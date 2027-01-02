@@ -1,0 +1,232 @@
+///|
+/// Custom user-defined RISC-V 64 target ISA proving open extensibility of the
+/// associated-type `TargetIsa` trait alongside built-in `X86_64Isa`/`AArch64Isa`.
+#derive(Eq, Hash, Debug)
+enum RiscVAbi {
+  Lp64d
+}
+
+///|
+#derive(Eq, Hash, Debug)
+enum RiscVRegClass {
+  IntReg
+  FpReg
+  VecReg
+}
+
+///|
+#derive(Eq, Hash, Debug)
+enum RiscVPReg {
+  X(Int32)
+  F(Int32)
+  V(Int32)
+}
+
+///|
+struct RiscVFunc {
+  prog : @regalloc.Program
+}
+
+///|
+struct RiscV64Isa {}
+
+///|
+impl @abi.TargetIsa for RiscV64Isa {
+  type Func = RiscVFunc
+  type PReg = RiscVPReg
+  type RegClass = RiscVRegClass
+  type ABI = RiscVAbi
+  fn isa_name(self) {
+    ignore(self)
+    "riscv64"
+  }
+  fn env_for(self, abi) {
+    ignore(self)
+    ignore(abi)
+    @regalloc.MachineEnv::new(
+      preferred_int=[
+        @regalloc.PReg::int(10),
+        @regalloc.PReg::int(11),
+        @regalloc.PReg::int(12),
+      ],
+      non_preferred_int=[@regalloc.PReg::int(18), @regalloc.PReg::int(19)],
+      preferred_float=[@regalloc.PReg::float(10), @regalloc.PReg::float(11)],
+      non_preferred_float=[
+        @regalloc.PReg::float(18),
+        @regalloc.PReg::float(19),
+      ],
+      caller_saved_int=[
+        @regalloc.PReg::int(10),
+        @regalloc.PReg::int(11),
+        @regalloc.PReg::int(12),
+      ],
+      caller_saved_float=[@regalloc.PReg::float(10), @regalloc.PReg::float(11)],
+      scratch_int=@regalloc.PReg::int(5),
+      scratch_float=@regalloc.PReg::float(0),
+    )
+  }
+  fn reg_class(self, cls) {
+    ignore(self)
+    match cls {
+      IntReg => @regalloc.Int
+      FpReg => @regalloc.Float
+      VecReg => @regalloc.Vector
+    }
+  }
+  fn encode(self, p) {
+    ignore(self)
+    match p {
+      X(i) => @regalloc.PReg::int(i)
+      F(i) => @regalloc.PReg::float(i)
+      V(i) => @regalloc.PReg::vec(i)
+    }
+  }
+  fn decode(self, p) {
+    ignore(self)
+    match p.class {
+      Int => RiscVPReg::X(p.index)
+      Float => RiscVPReg::F(p.index)
+      Vector => RiscVPReg::V(p.index)
+    }
+  }
+  fn lower_func(self, func) {
+    ignore(self)
+    func.prog
+  }
+}
+
+///|
+fn build_cross_call_fp_program() -> @regalloc.Program raise @regalloc.RegAllocError {
+  let b = @regalloc.ProgramBuilder::new()
+  let bb = b.new_block()
+  let x = b.new_int()
+  let f = b.new_float()
+  let y = b.new_int()
+  let _ = b.emit(
+    bb,
+    [@regalloc.Operand::def_any(x), @regalloc.Operand::def_any(f)],
+  )
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(y)], is_call=true)
+  let _ = b.emit(
+    bb,
+    [
+      @regalloc.Operand::use_any(x),
+      @regalloc.Operand::use_any(f),
+      @regalloc.Operand::use_any(y),
+    ],
+  )
+  b.build()
+}
+
+///|
+test "custom user TargetIsa (RiscV64Isa) allocates and verifies via associated types" {
+  let isa : RiscV64Isa = RiscV64Isa::{ }
+  let prog = build_cross_call_fp_program()
+  let rv_func : RiscVFunc = { prog, }
+  let res = @abi.allocate_target(isa, Lp64d, rv_func)
+  assert_eq(res.isa_name, "riscv64")
+  assert_eq(res.total_spills(), 0)
+  let x_reg = @abi.inst_isa_preg(isa, res, @regalloc.BlockId::new(0), 2, 0)
+  let f_reg = @abi.inst_isa_preg(isa, res, @regalloc.BlockId::new(0), 2, 1)
+  assert_true(x_reg == X(18) || x_reg == X(19))
+  assert_true(f_reg == F(18) || f_reg == F(19))
+  let classes : Array[RiscVRegClass] = [IntReg, FpReg, VecReg]
+  assert_eq(classes.length(), 3)
+}
+
+///|
+test "Rank-1 HKT RegFunctor satisfies identity and composition laws across containers" {
+  let isa = @abi.X86_64Isa::new()
+  let p = @regalloc.PReg::int(3)
+  let a : @abi.RegAssignment[@regalloc.PReg] = @abi.Phys(p)
+  let decoded : @abi.RegAssignment[@abi.X86PReg] = @abi.remap_regs(
+    a,
+    fn(r) { isa.decode(r) },
+  )
+  assert_eq(decoded, @abi.Phys(@abi.X86PReg::rbx()))
+
+  // Identity law on RegAssignment, Option, Array
+  assert_eq(@abi.remap_regs(decoded, fn(x : @abi.X86PReg) { x }), decoded)
+  let opt : @abi.X86PReg? = Some(@abi.X86PReg::rax())
+  assert_eq(@abi.remap_regs(opt, fn(x : @abi.X86PReg) { x }), opt)
+  let arr = [@abi.X86PReg::rax(), @abi.X86PReg::rbx()]
+  assert_eq(@abi.remap_regs(arr, fn(r) { r.mnemonic() }), ["rax", "rbx"])
+
+  // Composition law: fmap(fmap(a, f), g) == fmap(a, g . f)
+  let step1 : @abi.RegAssignment[@abi.X86PReg] = @abi.remap_regs(
+    a,
+    fn(r) { isa.decode(r) },
+  )
+  let lhs = @abi.remap_regs(step1, fn(r) { r.mnemonic() })
+  let rhs = @abi.remap_regs(a, fn(r) { isa.decode(r).mnemonic() })
+  assert_eq(lhs, rhs)
+  assert_eq(lhs, @abi.Phys("rbx"))
+}
+
+///|
+test "X86_64Isa SysV vs Win64 ABI callee-saved float behavior via #graft.monomorph" {
+  let isa : @abi.X86_64Isa = @abi.X86_64Isa::new()
+  let prog = build_cross_call_fp_program()
+  let func : @abi.X86Func = @abi.X86Func::new("cross_call_fp", prog)
+
+  // Win64 has callee-saved xmm6..xmm14, so float survives call in register with zero spills.
+  let win_res = @abi.allocate_target(isa, @abi.Win64, func)
+  assert_eq(win_res.isa_name, "x86_64")
+  assert_eq(win_res.total_spills(), 0)
+  let win_f_reg = @abi.inst_isa_preg(
+    isa,
+    win_res,
+    @regalloc.BlockId::new(0),
+    2,
+    1,
+  )
+  let win_ok = match win_f_reg {
+    @abi.Xmm(n) => n >= 6 && n <= 14
+    _ => false
+  }
+  assert_true(win_ok)
+
+  // SysV has no callee-saved XMM registers; allocator handles call crossing and verifies.
+  let sysv_res = @abi.allocate_target(isa, @abi.SysV, func)
+  assert_eq(sysv_res.isa_name, "x86_64")
+  let sysv_x_reg = @abi.inst_isa_preg(
+    isa,
+    sysv_res,
+    @regalloc.BlockId::new(0),
+    2,
+    0,
+  )
+  assert_true(
+    sysv_x_reg == @abi.X86PReg::rbx() ||
+      sysv_x_reg == @abi.X86PReg::r12() ||
+      sysv_x_reg == @abi.X86PReg::r13() ||
+      sysv_x_reg == @abi.X86PReg::r14() ||
+      sysv_x_reg == @abi.X86PReg::r15(),
+  )
+  assert_eq(@abi.X86PReg::rax().mnemonic(), "rax")
+  assert_eq(@abi.Xmm(7).mnemonic(), "xmm7")
+}
+
+///|
+test "AArch64Isa AAPCS64 callee-saved X19..X28 and D8..D15 via #graft.monomorph" {
+  let isa : @abi.AArch64Isa = @abi.AArch64Isa::new()
+  let prog = build_cross_call_fp_program()
+  let func : @abi.Arm64Func = @abi.Arm64Func::new("arm64_call_fp", prog)
+  let res = @abi.allocate_target(isa, @abi.Aapcs64, func)
+  assert_eq(res.isa_name, "aarch64")
+  assert_eq(res.total_spills(), 0)
+  let x_reg = @abi.inst_isa_preg(isa, res, @regalloc.BlockId::new(0), 2, 0)
+  let d_reg = @abi.inst_isa_preg(isa, res, @regalloc.BlockId::new(0), 2, 1)
+  let x_ok = match x_reg {
+    @abi.X(n) => n >= 19 && n <= 28
+    _ => false
+  }
+  let d_ok = match d_reg {
+    @abi.D(n) => n >= 8 && n <= 15
+    _ => false
+  }
+  assert_true(x_ok)
+  assert_true(d_ok)
+  assert_eq(x_reg.mnemonic(), "x19")
+  assert_eq(d_reg.mnemonic(), "d8")
+}

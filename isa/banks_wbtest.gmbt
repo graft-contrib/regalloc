@@ -1,0 +1,189 @@
+///|
+/// Whitebox tests verifying `NamedTuple` `BankSet` row algebra,
+/// `FromStruct[T]` + `All` structural derivation, custom `RegBank` impls,
+/// and exact `MachineEnv` equivalence with `@abi.X86_64Isa` / `@abi.AArch64Isa`.
+pub(all) struct MiniRiscBanks {
+  gpr : BankConfig[GprBank]
+  fpr : BankConfig[FprBank]
+}
+
+///|
+#valtype
+#derive(Eq, Hash, Debug)
+struct AddrBank {}
+
+///|
+impl RegBank for AddrBank with bank_tag() {
+  { tag: AddrBank::{ }, reg_class: @regalloc.Int, name: "addr", }
+}
+
+///|
+test "NamedTuple BankSet row algebra: counts, spills, merge, field_get, and symbolic verify" {
+  let (prog, _, _) = build_dsl_loop_program()
+  let base_row = x86_64_bank_row(@abi.SysV)
+  let base_set : BankSet[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  )] = BankSet::{ banks: base_row, }
+
+  // Compile-time bank name reflection
+  let names = bank_names[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  )]()
+  assert_eq(names, ["gpr", "fpr", "vec"])
+
+  // Compile-time bank projection (`bank_get`)
+  let gpr_cfg = bank_get[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  ), "gpr"](base_set)
+  assert_eq(gpr_cfg.scratch, TypedPReg::new(11))
+
+  // Right-biased compile-time `bank_merge` overriding just the `vec` bank
+  let tiny_vec : BankConfig[VecBank] = BankConfig::new(
+    preferred=[TypedPReg::new(0), TypedPReg::new(1)],
+    caller_saved=[TypedPReg::new(0)],
+    scratch=TypedPReg::new(15),
+  )
+  let vec_override : BankSet[#(vec : BankConfig[VecBank])] = BankSet::{
+    banks: #(vec = tiny_vec),
+  }
+  let merged = bank_merge[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  ), #(vec : BankConfig[VecBank])](base_set, vec_override)
+  let merged_banks : #(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  ) = merged.banks
+  let res = allocate_banked_row[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  )](merged_banks, prog)
+  assert_eq(res.counts.gpr, 13)
+  assert_eq(res.counts.fpr, 15)
+  assert_eq(res.counts.vec, 2)
+  assert_true(res.spills.gpr >= 0)
+  assert_true(res.spills.fpr >= 0)
+  assert_eq(res.spills.vec, 0)
+}
+
+///|
+test "FromStruct + All structural bank derivation and custom user RegBank" {
+  let spec : MiniRiscBanks = {
+    gpr: BankConfig::new(
+      preferred=[TypedPReg::new(0), TypedPReg::new(1)],
+      non_preferred=[TypedPReg::new(2), TypedPReg::new(3)],
+      caller_saved=[TypedPReg::new(0), TypedPReg::new(1)],
+      scratch=TypedPReg::new(30),
+    ),
+    fpr: BankConfig::new(
+      preferred=[TypedPReg::new(0)],
+      non_preferred=[TypedPReg::new(1)],
+      caller_saved=[TypedPReg::new(0)],
+      scratch=TypedPReg::new(31),
+    ),
+  }
+  assert_eq(struct_bank_names[MiniRiscBanks](), ["gpr", "fpr"])
+
+  given ir : TypedIrBuilder = TypedIrBuilder::new()
+  let bb = new_block()
+  let g0 : TypedVReg[GprBank] = new_vreg()
+  let g1 : TypedVReg[GprBank] = new_vreg()
+  let f0 : TypedVReg[FprBank] = new_vreg()
+  {
+    given blk : @regalloc.BlockId = bb
+    let _ = emit_ops([def_reg(g0), def_reg(f0)])
+    let _ = emit_call([def_reg(g1)])
+    let _ = emit_ops(
+      [use_reg(g0), use_reg(g1), use_reg(f0), temp_reg[GprBank]()],
+    )
+  }
+  let prog = build_program()
+  let out = allocate_banked_struct[MiniRiscBanks](spec, prog)
+  assert_eq(out.total_spills(), 0)
+
+  // Custom AddrBank in a user-defined NamedTuple bank row
+  let addr_cfg : BankConfig[AddrBank] = BankConfig::new(
+    preferred=[TypedPReg::new(0), TypedPReg::new(1)],
+    non_preferred=[TypedPReg::new(2)],
+    caller_saved=[TypedPReg::new(0)],
+    scratch=TypedPReg::new(7),
+  )
+  let fp_cfg : BankConfig[FprBank] = BankConfig::new(
+    preferred=[TypedPReg::new(0)],
+    non_preferred=[TypedPReg::new(1)],
+    caller_saved=[TypedPReg::new(0)],
+    scratch=TypedPReg::new(7),
+  )
+  let custom_row : #(addr : BankConfig[AddrBank], fp : BankConfig[FprBank]) = #(
+    addr = addr_cfg,
+    fp = fp_cfg,
+  )
+  let custom_res = allocate_banked_row[#(
+    addr : BankConfig[AddrBank],
+    fp : BankConfig[FprBank],
+  )](custom_row, prog)
+  assert_eq(custom_res.counts.addr, 3)
+  assert_eq(custom_res.counts.fp, 2)
+  assert_eq(custom_res.spills.addr, 0)
+  assert_eq(custom_res.spills.fp, 0)
+
+  // Duplicate RegClass banks in a single row must be rejected
+  let dup_a : BankConfig[GprBank] = BankConfig::new(
+    preferred=[TypedPReg::new(0)],
+    scratch=TypedPReg::new(7),
+  )
+  let dup_b : BankConfig[AddrBank] = BankConfig::new(
+    preferred=[TypedPReg::new(1)],
+    scratch=TypedPReg::new(8),
+  )
+  let dup_row : #(a : BankConfig[GprBank], b : BankConfig[AddrBank]) = #(
+    a = dup_a,
+    b = dup_b,
+  )
+  let dup_err = try {
+    let _ = bank_env_from_row[#(
+      a : BankConfig[GprBank],
+      b : BankConfig[AddrBank],
+    )](dup_row)
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+  assert_true(dup_err)
+}
+
+///|
+test "x86_64_bank_row and aarch64_bank_row match TargetIsa::env_for MachineEnv" {
+  let x86 = @abi.X86_64Isa::new()
+  let sysv_env = bank_env_from_row[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  )](x86_64_bank_row(@abi.SysV))
+  assert_eq(sysv_env, x86.env_for(@abi.SysV))
+
+  let win64_env = bank_env_from_row[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  )](x86_64_bank_row(@abi.Win64))
+  assert_eq(win64_env, x86.env_for(@abi.Win64))
+
+  let arm = @abi.AArch64Isa::new()
+  let arm_env = bank_env_from_row[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  )](aarch64_bank_row(@abi.Aapcs64))
+  assert_eq(arm_env, arm.env_for(@abi.Aapcs64))
+}

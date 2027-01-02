@@ -1,0 +1,11 @@
+// Graft type-level API (const-N RegSet[N] & Match Types, FromStruct/All
+// machine validation, and associated-type RegTarget/RegFunction traits).
+mbt_compat = "off"
+
+uses {
+  "graft-contrib/regalloc",
+  "graft-contrib/regalloc/isa",
+  "graft-contrib/regalloc/isa/abi",
+  "graft-lang/std/tuple",
+  "graft-lang/x/fmt/plugin" @fmt,
+}

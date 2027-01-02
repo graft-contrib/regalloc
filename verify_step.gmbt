@@ -1,0 +1,475 @@
+///|
+priv struct VerifyCtx {
+  env : MachineEnv
+  num_int_spills : Int32
+  num_float_spills : Int32
+  num_vec_spills : Int32
+  used_callee : Array[PReg]
+  is_gc_vreg : Array[Bool]
+  is_remat_vreg : Array[Bool]
+  program_snaps : Array[SnapshotReq]
+  output_snaps : Array[Array[(VReg, Allocation)]]
+}
+
+///|
+fn fail_verify(msg : String, at : String) -> Unit raise RegAllocError {
+  raise VerificationFailed(msg + at)
+}
+
+///|
+fn slot_limit(cls : RegClass) using (ctx : VerifyCtx) -> Int32 {
+  match cls {
+    Int => ctx.num_int_spills
+    Float => ctx.num_float_spills
+    Vector => ctx.num_vec_spills
+  }
+}
+
+///|
+fn preg_ord(p : PReg) -> Int32 {
+  match p.class {
+    Int => 0
+    Float => 1
+    Vector => 2
+  }
+}
+
+///|
+fn slot_ord(s : SpillSlot) -> Int32 {
+  match s.class {
+    Int => 0
+    Float => 1
+    Vector => 2
+  }
+}
+
+///|
+fn verify_callee_recorded(p : PReg, at : String) using (
+  ctx : VerifyCtx,
+) -> Unit raise RegAllocError {
+  given env : MachineEnv = ctx.env
+  if !is_caller_saved(p) && !is_scratch(p) && !ctx.used_callee.contains(p) {
+    fail_verify("callee-saved register missing from used_callee_saved", at)
+  }
+}
+
+///|
+fn verify_edit(ed : Edit, at : String) using (
+  ctx : VerifyCtx,
+) -> Unit raise RegAllocError {
+  given env : MachineEnv = ctx.env
+  match ed {
+    Move(src, dst) => {
+      if src.class() != dst.class() {
+        fail_verify("cross-class move", at)
+      }
+      if src is Stack(_) && dst is Stack(_) {
+        fail_verify("illegal bare Stack->Stack move", at)
+      }
+      match src {
+        Stack(s) => {
+          let lim = slot_limit(s.class)
+          if s.index < 0 || s.index >= lim {
+            fail_verify("source spill slot out of bounds", at)
+          }
+        }
+        Reg(_) => ()
+      }
+      match dst {
+        Stack(s) => {
+          let lim = slot_limit(s.class)
+          if s.index < 0 || s.index >= lim {
+            fail_verify("dest spill slot out of bounds", at)
+          }
+        }
+        Reg(p) =>
+          if !is_caller_saved(p) &&
+            !is_scratch(p) &&
+            !ctx.used_callee.contains(p) {
+            fail_verify(
+              "callee-saved register written without being recorded in used_callee_saved",
+              at,
+            )
+          }
+      }
+    }
+  }
+}
+
+///|
+fn apply_verify_edit(
+  ed : Edit,
+  at : String,
+  state : Map[Allocation, Int32],
+) using (ctx : VerifyCtx) -> Unit raise RegAllocError {
+  verify_edit(ed, at)
+  match ed {
+    Move(src, dst) =>
+      match state.get(src) {
+        Some(sym) => { state[dst] = sym }
+        None => state.remove(dst)
+      }
+  }
+}
+
+///|
+fn verify_inst_step(
+  i : Int32,
+  inst : Inst,
+  allocs : Array[Allocation],
+  before_edits : Array[Edit],
+  before_remats : Array[(VReg, PReg)],
+  after_edits : Array[Edit],
+  snap_ids : Array[Int32]?,
+  safepoint_map : SafepointMap?,
+  expected_gc_live : Array[Int32],
+  state : Map[Allocation, Int32],
+  check_snaps : Bool,
+) using (ctx : VerifyCtx) -> Unit raise RegAllocError {
+  given env : MachineEnv = ctx.env
+  let at = @fmt.format!(" at inst {}", i)
+
+  // Apply Before(i) edits.
+  let mut bi = 0
+  while bi < before_edits.length() {
+    apply_verify_edit(before_edits[bi], at, state)
+    bi += 1
+  }
+  // 1b. Apply Before(i) rematerializations.
+  let mut ri = 0
+  while ri < before_remats.length() {
+    let (v, p) = before_remats[ri]
+    if v.id < 0 ||
+      v.id >= ctx.is_remat_vreg.length() ||
+      !ctx.is_remat_vreg[v.id] {
+      raise VerificationFailed(
+        @fmt.format!("remat of non-rematerializable v{}{}", v.id, at),
+      )
+    }
+    if p.class != v.class {
+      fail_verify("remat class mismatch", at)
+    }
+    if is_scratch(p) {
+      fail_verify("remat cannot target scratch register", at)
+    }
+    verify_callee_recorded(p, at)
+    state[Reg(p)] = v.id
+    ri += 1
+  }
+
+  // Check snapshots right AFTER Before(i) edits and BEFORE instruction i executes.
+  if check_snaps && snap_ids is Some(snaps) {
+    let mut si = 0
+    while si < snaps.length() {
+      let s = snaps[si]
+      let req = ctx.program_snaps[s]
+      let got = ctx.output_snaps[s]
+      if got.length() != req.live.length() {
+        fail_verify("snapshot live count mismatch", at)
+      }
+      let mut k = 0
+      while k < req.live.length() {
+        let (gv, gloc) = got[k]
+        if gv != req.live[k] {
+          fail_verify("snapshot vreg order mismatch", at)
+        }
+        match gloc {
+          Stack(sl) => {
+            let lim = slot_limit(sl.class)
+            if sl.index < 0 || sl.index >= lim {
+              fail_verify("snapshot spill slot out of bounds", at)
+            }
+          }
+          Reg(_) => ()
+        }
+        if state.get(gloc) != Some(gv.id) {
+          raise VerificationFailed(
+            @fmt.format!("snapshot{} expected v{} in assigned loc", at, gv.id),
+          )
+        }
+        k += 1
+      }
+      si += 1
+    }
+  }
+
+  if allocs.length() != inst.operands.length() {
+    fail_verify("operand alloc count mismatch", at)
+  }
+
+  // Verify Use operands & constraints.
+  let use_regs : Array[PReg] = []
+  let mut uj = 0
+  while uj < inst.operands.length() {
+    if inst.operands[uj] is Use(v, c) {
+      let loc = allocs[uj]
+      match loc {
+        Reg(p) => {
+          if p.class != v.class {
+            fail_verify("use reg class mismatch", at)
+          }
+          if c is FixedReg(fp) && p != fp {
+            fail_verify("use FixedReg violated", at)
+          }
+          if !use_regs.contains(p) {
+            use_regs.push(p)
+          }
+        }
+        Stack(sl) => {
+          if !(c is Any) {
+            fail_verify("use allocated to stack", at)
+          }
+          if sl.class != v.class {
+            fail_verify("use stack class mismatch", at)
+          }
+          let lim = slot_limit(sl.class)
+          if sl.index < 0 || sl.index >= lim {
+            fail_verify("use stack slot out of bounds", at)
+          }
+        }
+      }
+      if state.get(loc) != Some(v.id) {
+        raise VerificationFailed(@fmt.format!("use v{} missing{}", v.id, at))
+      }
+    }
+    uj += 1
+  }
+
+  // Verify & apply EarlyDef / Temp.
+  let early_regs : Array[PReg] = []
+  let mut ej = 0
+  while ej < inst.operands.length() {
+    match inst.operands[ej] {
+      EarlyDef(v, c) => {
+        let loc = allocs[ej]
+        guard loc is Reg(p) else {
+          fail_verify("earlydef allocated to stack", at)
+          return
+        }
+        if p.class != v.class {
+          fail_verify("earlydef reg class mismatch", at)
+        }
+        if c is FixedReg(fp) && p != fp {
+          fail_verify("earlydef FixedReg violated", at)
+        }
+        if use_regs.contains(p) {
+          fail_verify("EarlyDef collides with Use register", at)
+        }
+        if early_regs.contains(p) {
+          fail_verify("EarlyDef collides with another EarlyDef/Temp", at)
+        }
+        verify_callee_recorded(p, at)
+        early_regs.push(p)
+        state[loc] = v.id
+      }
+      Temp(cls) => {
+        let loc = allocs[ej]
+        guard loc is Reg(p) else {
+          fail_verify("Temp allocated to stack", at)
+          return
+        }
+        if p.class != cls {
+          fail_verify("Temp reg class mismatch", at)
+        }
+        if use_regs.contains(p) {
+          fail_verify("Temp collides with Use register", at)
+        }
+        if early_regs.contains(p) {
+          fail_verify("Temp collides with another EarlyDef/Temp", at)
+        }
+        verify_callee_recorded(p, at)
+        early_regs.push(p)
+        state.remove(loc)
+      }
+      _ => ()
+    }
+    ej += 1
+  }
+
+  // Apply call & explicit Clobbers.
+  if inst.is_call {
+    let mut ci = 0
+    while ci < env.caller_saved_int.length() {
+      state.remove(Reg(env.caller_saved_int[ci]))
+      ci += 1
+    }
+    let mut cf = 0
+    while cf < env.caller_saved_float.length() {
+      state.remove(Reg(env.caller_saved_float[cf]))
+      cf += 1
+    }
+    let mut cv = 0
+    while cv < env.caller_saved_vec.length() {
+      state.remove(Reg(env.caller_saved_vec[cv]))
+      cv += 1
+    }
+  }
+  let mut cj = 0
+  while cj < inst.operands.length() {
+    if inst.operands[cj] is Clobber(p) {
+      verify_callee_recorded(p, at)
+      state.remove(Reg(p))
+    }
+    cj += 1
+  }
+
+  // 4b. Verify GC safepoint stack map against symbolic state.
+  if inst.is_safepoint {
+    guard safepoint_map is Some(sp) else {
+      fail_verify("missing safepoint map", at)
+      return
+    }
+    let mut k = 0
+    while k < sp.live_regs.length() {
+      let p = sp.live_regs[k]
+      if k > 0 {
+        let prev = sp.live_regs[k - 1]
+        let ord_prev = preg_ord(prev)
+        let ord_cur = preg_ord(p)
+        if ord_prev > ord_cur ||
+          (ord_prev == ord_cur && prev.index >= p.index) {
+          fail_verify("safepoint live_regs not strictly sorted", at)
+        }
+      }
+      match state.get(Reg(p)) {
+        Some(vid) =>
+          if vid < 0 || vid >= ctx.is_gc_vreg.length() || !ctx.is_gc_vreg[vid] {
+            fail_verify(
+              "safepoint live_regs entry does not hold a live GC vreg",
+              at,
+            )
+          }
+        None =>
+          fail_verify(
+            "safepoint live_regs entry does not hold a live GC vreg",
+            at,
+          )
+      }
+      k += 1
+    }
+    let mut sk = 0
+    while sk < sp.live_slots.length() {
+      let sl = sp.live_slots[sk]
+      if sk > 0 {
+        let prev = sp.live_slots[sk - 1]
+        let ord_prev = slot_ord(prev)
+        let ord_cur = slot_ord(sl)
+        if ord_prev > ord_cur ||
+          (ord_prev == ord_cur && prev.index >= sl.index) {
+          fail_verify("safepoint live_slots not strictly sorted", at)
+        }
+      }
+      let lim = slot_limit(sl.class)
+      if sl.index < 0 || sl.index >= lim {
+        fail_verify("safepoint spill slot out of bounds", at)
+      }
+      match state.get(Stack(sl)) {
+        Some(vid) =>
+          if vid < 0 || vid >= ctx.is_gc_vreg.length() || !ctx.is_gc_vreg[vid] {
+            fail_verify(
+              "safepoint live_slots entry does not hold a live GC vreg",
+              at,
+            )
+          }
+        None =>
+          fail_verify(
+            "safepoint live_slots entry does not hold a live GC vreg",
+            at,
+          )
+      }
+      sk += 1
+    }
+    let mut gi = 0
+    while gi < expected_gc_live.length() {
+      let vid = expected_gc_live[gi]
+      let mut covered = false
+      let mut rk = 0
+      while rk < sp.live_regs.length() {
+        if state.get(Reg(sp.live_regs[rk])) == Some(vid) {
+          covered = true
+          break
+        }
+        rk += 1
+      }
+      if !covered {
+        let mut slk = 0
+        while slk < sp.live_slots.length() {
+          if state.get(Stack(sp.live_slots[slk])) == Some(vid) {
+            covered = true
+            break
+          }
+          slk += 1
+        }
+      }
+      if !covered {
+        raise VerificationFailed(
+          @fmt.format!("safepoint missing live GC v{}{}", vid, at),
+        )
+      }
+      gi += 1
+    }
+  }
+
+  // Verify & apply Def operands.
+  let def_regs : Array[PReg] = []
+  let def_stacks : Array[SpillSlot] = []
+  let mut dj = 0
+  while dj < inst.operands.length() {
+    if inst.operands[dj] is Def(v, c) {
+      let loc = allocs[dj]
+      match loc {
+        Reg(p) => {
+          if p.class != v.class {
+            fail_verify("def reg class mismatch", at)
+          }
+          match c {
+            FixedReg(fp) =>
+              if p != fp {
+                fail_verify("def FixedReg violated", at)
+              }
+            ReuseInput(k) =>
+              if k < 0 || k >= allocs.length() || loc != allocs[k] {
+                fail_verify("def ReuseInput violated", at)
+              }
+            AnyReg => ()
+            Any => ()
+          }
+          if early_regs.contains(p) {
+            fail_verify("Def collides with EarlyDef/Temp", at)
+          }
+          if def_regs.contains(p) {
+            fail_verify("Def collides with another Def", at)
+          }
+          verify_callee_recorded(p, at)
+          def_regs.push(p)
+          state[loc] = v.id
+        }
+        Stack(sl) => {
+          if !(c is Any) {
+            fail_verify("def allocated to stack", at)
+          }
+          if sl.class != v.class {
+            fail_verify("def stack class mismatch", at)
+          }
+          let lim = slot_limit(sl.class)
+          if sl.index < 0 || sl.index >= lim {
+            fail_verify("def stack slot out of bounds", at)
+          }
+          if def_stacks.contains(sl) {
+            fail_verify("Def collides with another stack Def", at)
+          }
+          def_stacks.push(sl)
+          state[loc] = v.id
+        }
+      }
+    }
+    dj += 1
+  }
+
+  // Apply After(i) edits.
+  let mut ai = 0
+  while ai < after_edits.length() {
+    apply_verify_edit(after_edits[ai], at, state)
+    ai += 1
+  }
+}

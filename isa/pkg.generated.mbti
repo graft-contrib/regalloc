@@ -1,0 +1,163 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/regalloc/isa"
+
+import {
+  "graft-contrib/regalloc",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn[B : RegBank] add_param(@regalloc.BlockId, TypedIrBuilder) -> TypedVReg[B] raise @regalloc.RegAllocError
+
+pub fn branch_args(@regalloc.BlockId, Array[@regalloc.VReg], TypedIrBuilder, @regalloc.BlockId) -> Unit raise @regalloc.RegAllocError
+
+pub fn branch_to(@regalloc.BlockId, TypedIrBuilder, @regalloc.BlockId) -> Unit raise @regalloc.RegAllocError
+
+pub fn build_program(TypedIrBuilder) -> @regalloc.Program
+
+pub fn[B : RegBank] clobber_reg(TypedPReg[B]) -> @regalloc.Operand
+
+pub fn[B : RegBank] def_any_loc(TypedVReg[B]) -> @regalloc.Operand
+
+pub fn[B : RegBank] def_fixed(TypedVReg[B], TypedPReg[B]) -> @regalloc.Operand
+
+pub fn[B : RegBank] def_reg(TypedVReg[B]) -> @regalloc.Operand
+
+pub fn[B : RegBank] def_reuse(TypedVReg[B], Int32) -> @regalloc.Operand
+
+pub fn[B : RegBank] early_def_fixed(TypedVReg[B], TypedPReg[B]) -> @regalloc.Operand
+
+pub fn[B : RegBank] early_def_reg(TypedVReg[B]) -> @regalloc.Operand
+
+pub fn emit_call(Array[@regalloc.Operand], TypedIrBuilder, @regalloc.BlockId) -> Int32 raise @regalloc.RegAllocError
+
+pub fn emit_call_safepoint(Array[@regalloc.Operand], TypedIrBuilder, @regalloc.BlockId) -> Int32 raise @regalloc.RegAllocError
+
+pub fn emit_ops(Array[@regalloc.Operand], TypedIrBuilder, @regalloc.BlockId) -> Int32 raise @regalloc.RegAllocError
+
+pub fn emit_safepoint(Array[@regalloc.Operand], TypedIrBuilder, @regalloc.BlockId) -> Int32 raise @regalloc.RegAllocError
+
+pub fn[B : RegBank] inst_typed_reg(@regalloc.AllocOutput, @regalloc.BlockId, Int32, Int32) -> TypedPReg[B] raise @regalloc.RegAllocError
+
+pub fn[B : RegBank] lift_typed_pregs(Array[@regalloc.PReg]) -> Array[TypedPReg[B]]
+
+pub fn new_block(TypedIrBuilder) -> @regalloc.BlockId
+
+pub fn new_gc_gpr(TypedIrBuilder) -> TypedVReg[GprBank]
+
+pub fn new_loop_block(Int32, TypedIrBuilder) -> @regalloc.BlockId
+
+pub fn[B : RegBank] new_remat(TypedIrBuilder) -> TypedVReg[B]
+
+pub fn[B : RegBank] new_vreg(TypedIrBuilder) -> TypedVReg[B]
+
+pub fn[B : RegBank] resolve_bank_moves(Array[(TypedLoc[B], TypedLoc[B])], TypedPReg[B]) -> Array[@regalloc.Edit] raise @regalloc.RegAllocError
+
+pub fn set_entry(@regalloc.BlockId, TypedIrBuilder) -> Unit raise @regalloc.RegAllocError
+
+pub fn snapshot(Int32, Array[@regalloc.VReg], TypedIrBuilder, @regalloc.BlockId) -> Unit raise @regalloc.RegAllocError
+
+pub fn[B : RegBank] use_any_loc(TypedVReg[B]) -> @regalloc.Operand
+
+pub fn[B : RegBank] use_fixed(TypedVReg[B], TypedPReg[B]) -> @regalloc.Operand
+
+pub fn[B : RegBank] use_reg(TypedVReg[B]) -> @regalloc.Operand
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct BankConfig[B] {
+  preferred : Array[TypedPReg[B]]
+  non_preferred : Array[TypedPReg[B]]
+  caller_saved : Array[TypedPReg[B]]
+  scratch : TypedPReg[B]
+}
+pub fn[B] BankConfig::new(preferred~ : Array[TypedPReg[B]], non_preferred? : Array[TypedPReg[B]], caller_saved? : Array[TypedPReg[B]], scratch~ : TypedPReg[B]) -> Self[B]
+pub impl[B : RegBank] BankDescriptor for BankConfig[B]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct BankPool {
+  reg_class : @regalloc.RegClass
+  preferred : Array[@regalloc.PReg]
+  non_preferred : Array[@regalloc.PReg]
+  caller_saved : Array[@regalloc.PReg]
+  scratch : @regalloc.PReg
+}
+pub fn BankPool::total_regs(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub(all) struct BankSet[Banks] {
+  banks : Banks
+}
+pub fn[Banks] BankSet::new(Banks) -> Self[Banks]
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) struct BankTag[B] {
+  tag : B
+  reg_class : @regalloc.RegClass
+  name : String
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) struct FprBank {
+}
+pub impl RegBank for FprBank
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) struct GprBank {
+}
+pub impl RegBank for GprBank
+
+pub struct TypedIrBuilder {
+  inner : @regalloc.ProgramBuilder
+}
+pub fn TypedIrBuilder::build(Self) -> @regalloc.Program
+pub fn TypedIrBuilder::new() -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum TypedLoc[B] {
+  Phys(TypedPReg[B])
+  Spill(TypedSpill[B])
+}
+pub fn[B : RegBank] TypedLoc::erased(Self[B]) -> @regalloc.Allocation
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct TypedPReg[B] {
+  index : Int32
+  bank : B
+}
+pub fn[B : RegBank] TypedPReg::erased(Self[B]) -> @regalloc.PReg
+pub fn[B : RegBank] TypedPReg::new(Int32) -> Self[B]
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct TypedSpill[B] {
+  index : Int32
+  bank : B
+}
+pub fn[B : RegBank] TypedSpill::erased(Self[B]) -> @regalloc.SpillSlot
+pub fn[B : RegBank] TypedSpill::new(Int32) -> Self[B]
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct TypedVReg[B] {
+  id : Int32
+  bank : B
+}
+pub fn[B : RegBank] TypedVReg::erased(Self[B]) -> @regalloc.VReg
+pub fn[B : RegBank] TypedVReg::new(Int32) -> Self[B]
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) struct VecBank {
+}
+pub impl RegBank for VecBank
+
+// Type aliases
+
+// Traits
+pub(open) trait BankDescriptor {
+  fn bank_pool(Self) -> BankPool
+}
+
+pub(open) trait RegBank {
+  fn bank_tag() -> BankTag[Self]
+}

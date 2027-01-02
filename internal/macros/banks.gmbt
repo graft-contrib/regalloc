@@ -1,0 +1,281 @@
+///|
+fn body_syntax(raw : String, span : @elab.Span) -> @elab.Syntax {
+  @elab.Syntax::from_raw(
+    raw,
+    span=@elab.Span::new(span.origin, span.start, span.start + raw.length()),
+  )
+}
+
+///|
+fn split_colon_pair(entry : @elab.Syntax) -> (String, String)? {
+  let parts = entry.split_top_level(":")
+  if parts.length() != 2 {
+    return None
+  }
+  let lhs = parts[0].raw.trim().to_owned()
+  let rhs = parts[1].raw.trim().to_owned()
+  if lhs.is_empty() || rhs.is_empty() {
+    None
+  } else {
+    Some((lhs, rhs))
+  }
+}
+
+///|
+fn quote_bank_pool_loop(
+  pool_field : String,
+  scratch_field : String,
+  bank : String,
+  cls_variant : String,
+) -> @elab.Quote {
+  let pool_id = @elab.Ident::raw(pool_field)
+  let scratch_id = @elab.Ident::raw(scratch_field)
+  let cls_id = @elab.Ident::raw(cls_variant)
+  let non_cls_msg = @elab.Lit::str(
+    "\{pool_field} contains non-\{cls_variant} register",
+  )
+  let scratch_msg = @elab.Lit::str(
+    "\{scratch_field} must not be in \{pool_field}",
+  )
+  let dup_msg = @elab.Lit::str("duplicate register in \{bank} pool")
+  @graft.quote! {
+    for p in env.$pool_id {
+      if !(p.class is $cls_id) {
+        raise InvalidProgram($non_cls_msg)
+      }
+      if p == env.$scratch_id {
+        raise InvalidProgram($scratch_msg)
+      }
+      if seen.contains(p.index) {
+        raise InvalidProgram($dup_msg)
+      }
+      seen[p.index] = true
+    }
+  }
+}
+
+///|
+/// `graft/vm` declaration macro generating per-bank `MachineEnv`
+/// total-register and callee-saved accessors (`total_{int,float,vec}_regs` and
+/// `callee_saved_{int,float,vec}`).
+///
+/// Entry format: `<bank_suffix>: <human_label>;`
+#graft.decl_elab("env_bank_methods")
+pub fn expand_env_bank_methods(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag(
+      "@regalloc_gen.env_bank_methods! must be used in a `const` declaration",
+    )
+  }
+  let entries = body_syntax(raw_body, span).split_top_level(";")
+  if entries.is_empty() {
+    fail_diag(
+      "@regalloc_gen.env_bank_methods! requires at least one `<bank>: <label>;` entry",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard split_colon_pair(entry) is Some((bank, label)) else {
+      fail_diag(
+        "@regalloc_gen.env_bank_methods! invalid entry '\{entry.raw}' (expected `<bank>: <label>`)",
+        span=entry.span,
+      )
+    }
+    let pref = @elab.Ident::raw("preferred_\{bank}")
+    let non_pref = @elab.Ident::raw("non_preferred_\{bank}")
+    let caller = @elab.Ident::raw("caller_saved_\{bank}")
+    let total_fn = @elab.Ident::raw("total_\{bank}_regs")
+    let callee_fn = @elab.Ident::raw("callee_saved_\{bank}")
+    items.push(
+      doc_item(
+        "Total number of allocatable \{label} registers in this environment.",
+        @graft.quote! {
+          pub fn MachineEnv::$total_fn(self : MachineEnv) -> Int32 {
+            self.$pref.length() + self.$non_pref.length()
+          }
+        },
+      ),
+    )
+    items.push(
+      doc_item(
+        "Returns all allocatable callee-saved \{label} registers.",
+        @graft.quote! {
+          pub fn MachineEnv::$callee_fn(self : MachineEnv) -> Array[PReg] {
+            let out : Array[PReg] = []
+            for p in self.$pref {
+              if !self.$caller.contains(p) {
+                out.push(p)
+              }
+            }
+            for p in self.$non_pref {
+              if !self.$caller.contains(p) {
+                out.push(p)
+              }
+            }
+            out
+          }
+        },
+      ),
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="env_bank_methods (\{entries.length()} banks)",
+  )
+}
+
+///|
+/// `graft/vm` declaration macro generating `ProgramBuilder::new_<bank>`
+/// and `ProgramBuilder::new_remat_<bank>` methods for every register class.
+///
+/// Entry format: `<bank_suffix>: <RegClassVariant>;`
+#graft.decl_elab("builder_bank_methods")
+pub fn expand_builder_bank_methods(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag(
+      "@regalloc_gen.builder_bank_methods! must be used in a `const` declaration",
+    )
+  }
+  let entries = body_syntax(raw_body, span).split_top_level(";")
+  if entries.is_empty() {
+    fail_diag(
+      "@regalloc_gen.builder_bank_methods! requires at least one `<bank>: <RegClass>;` entry",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard split_colon_pair(entry) is Some((bank, cls_variant)) else {
+      fail_diag(
+        "@regalloc_gen.builder_bank_methods! invalid entry '\{entry.raw}' (expected `<bank>: <RegClass>`)",
+        span=entry.span,
+      )
+    }
+    let new_fn = @elab.Ident::raw("new_\{bank}")
+    let remat_fn = @elab.Ident::raw("new_remat_\{bank}")
+    let cls_id = @elab.Ident::raw(cls_variant)
+    items.push(
+      doc_item(
+        "Allocates a fresh `\{cls_variant}` virtual register.",
+        @graft.quote! {
+          pub fn ProgramBuilder::$new_fn(self : ProgramBuilder) -> VReg {
+            self.new_vreg($cls_id)
+          }
+        },
+      ),
+    )
+    items.push(
+      doc_item(
+        "Allocates a fresh rematerializable `\{cls_variant}` virtual register.",
+        @graft.quote! {
+          pub fn ProgramBuilder::$remat_fn(self : ProgramBuilder) -> VReg {
+            let v = self.$new_fn()
+            self.remat_vregs.push(v)
+            v
+          }
+        },
+      ),
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="builder_bank_methods (\{entries.length()} banks)",
+  )
+}
+
+///|
+/// `graft/vm` declaration macro generating per-bank `MachineEnv` pool
+/// validators taking `env : MachineEnv` (invoked from `validate_env()`),
+/// eliminating 3-way duplicated validation loops in `validate.gmbt`.
+///
+/// Entry format: `<bank_suffix>: <RegClassVariant>;`
+#graft.decl_elab("validate_bank_pools")
+pub fn expand_validate_bank_pools(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag(
+      "@regalloc_gen.validate_bank_pools! must be used in a `const` declaration",
+    )
+  }
+  let entries = body_syntax(raw_body, span).split_top_level(";")
+  if entries.is_empty() {
+    fail_diag(
+      "@regalloc_gen.validate_bank_pools! requires at least one `<bank>: <RegClass>;` entry",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  let calls : Array[@elab.Quote] = []
+  for entry in entries {
+    guard split_colon_pair(entry) is Some((bank, cls_variant)) else {
+      fail_diag(
+        "@regalloc_gen.validate_bank_pools! invalid entry '\{entry.raw}' (expected `<bank>: <RegClass>`)",
+        span=entry.span,
+      )
+    }
+    let fn_id = @elab.Ident::raw("validate_\{bank}_pool")
+    let scratch_field = "scratch_\{bank}"
+    let pref_field = "preferred_\{bank}"
+    let non_pref_field = "non_preferred_\{bank}"
+    let caller_field = "caller_saved_\{bank}"
+    let scratch_id = @elab.Ident::raw(scratch_field)
+    let caller_id = @elab.Ident::raw(caller_field)
+    let cls_id = @elab.Ident::raw(cls_variant)
+    let scratch_msg = @elab.Lit::str(
+      "\{scratch_field} must have \{cls_variant} class",
+    )
+    let caller_msg = @elab.Lit::str(
+      "\{caller_field} contains non-\{cls_variant} register",
+    )
+    let pref_loop = quote_bank_pool_loop(
+      pref_field,
+      scratch_field,
+      bank,
+      cls_variant,
+    )
+    let non_pref_loop = quote_bank_pool_loop(
+      non_pref_field,
+      scratch_field,
+      bank,
+      cls_variant,
+    )
+    items.push(
+      @graft.quote! {
+        fn $fn_id(env : MachineEnv) -> Unit raise RegAllocError {
+          if !(env.$scratch_id.class is $cls_id) {
+            raise InvalidProgram($scratch_msg)
+          }
+          let seen : Map[Int32, Bool] = Map([])
+          $pref_loop
+          $non_pref_loop
+          for p in env.$caller_id {
+            if !(p.class is $cls_id) {
+              raise InvalidProgram($caller_msg)
+            }
+          }
+        }
+      },
+    )
+    calls.push(@graft.quote! { $fn_id(env) })
+  }
+  items.push(
+    @graft.quote! {
+      fn validate_all_bank_pools(env : MachineEnv) -> Unit raise RegAllocError {
+        $*(calls, "\n")
+      }
+    },
+  )
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="validate_bank_pools (\{entries.length()} banks)",
+  )
+}

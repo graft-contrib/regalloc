@@ -1,0 +1,611 @@
+///|
+/// `FromStruct[T]` + `All` target machine descriptor validation and
+/// `const N`-bounded opaque register bank specifications.
+
+///|
+/// Materialized bank pool description returned by a single-method
+/// `MachineBankSpec` implementation.
+#derive(Eq, Debug)
+pub(all) struct MachineBankInfo {
+  reg_class : @regalloc.RegClass
+  capacity : Int32
+  preferred : Array[Int32]
+  non_preferred : Array[Int32]
+  caller_saved : Array[Int32]
+  scratch : Int32
+}
+
+///|
+/// Summary record produced per bank field during `FromStruct[T]` machine
+/// descriptor validation.
+#valtype
+#derive(Eq, Debug)
+pub(all) struct BankAuditEntry {
+  reg_class : @regalloc.RegClass
+  capacity : Int32
+  allocatable : Int32
+  caller_saved : Int32
+  callee_saved : Int32
+  scratch : Int32
+}
+
+///|
+/// Single-method trait discharged via `All[FromStruct[T], MachineBankSpec]`
+/// for structural target machine descriptor validation.
+pub(open) trait MachineBankSpec {
+  fn bank_info(Self) -> MachineBankInfo
+}
+
+///|
+/// Monomorphic bank pool specification for user-defined `pub(all) struct`
+/// target machine descriptors validated via `FromStruct[T]` + `All`.
+#derive(Eq, Debug)
+pub(all) struct BankSpec {
+  reg_class : @regalloc.RegClass
+  capacity : Int32
+  preferred : Array[Int32]
+  non_preferred : Array[Int32]
+  caller_saved : Array[Int32]
+  scratch : Int32
+}
+
+///|
+pub fn BankSpec::new(
+  reg_class~ : @regalloc.RegClass,
+  capacity~ : Int32,
+  preferred~ : Array[Int32],
+  non_preferred~ : Array[Int32] = [],
+  caller_saved~ : Array[Int32] = [],
+  scratch~ : Int32,
+) -> BankSpec {
+  { reg_class, capacity, preferred, non_preferred, caller_saved, scratch, }
+}
+
+///|
+pub impl MachineBankSpec for BankSpec with bank_info(self) {
+  {
+    reg_class: self.reg_class,
+    capacity: self.capacity,
+    preferred: self.preferred,
+    non_preferred: self.non_preferred,
+    caller_saved: self.caller_saved,
+    scratch: self.scratch,
+  }
+}
+
+///|
+/// Opaque backing storage for compile-time-capacity-bounded `BoundedBank[N]`.
+/// Private fields prevent external callers from forging invalid banks or
+/// mutating validated register pools and masks.
+#derive(Eq, Debug)
+struct BoundedBankData[Tag] {
+  reg_class : @regalloc.RegClass
+  capacity : Int32
+  preferred : Array[Int32]
+  non_preferred : Array[Int32]
+  caller_saved : Array[Int32]
+  scratch : Int32
+  allocatable_mask : RegSetData[Tag]
+  caller_saved_mask : RegSetData[Tag]
+}
+
+///|
+pub fn[Tag] BoundedBankData::reg_class(
+  self : BoundedBankData[Tag],
+) -> @regalloc.RegClass {
+  self.reg_class
+}
+
+///|
+pub fn[Tag] BoundedBankData::capacity(self : BoundedBankData[Tag]) -> Int32 {
+  self.capacity
+}
+
+///|
+pub fn[Tag] BoundedBankData::preferred(
+  self : BoundedBankData[Tag],
+) -> Array[Int32] {
+  self.preferred.copy()
+}
+
+///|
+pub fn[Tag] BoundedBankData::non_preferred(
+  self : BoundedBankData[Tag],
+) -> Array[Int32] {
+  self.non_preferred.copy()
+}
+
+///|
+pub fn[Tag] BoundedBankData::caller_saved(
+  self : BoundedBankData[Tag],
+) -> Array[Int32] {
+  self.caller_saved.copy()
+}
+
+///|
+pub fn[Tag] BoundedBankData::scratch(self : BoundedBankData[Tag]) -> Int32 {
+  self.scratch
+}
+
+///|
+pub fn[Tag] BoundedBankData::allocatable_mask(
+  self : BoundedBankData[Tag],
+) -> RegSetData[Tag] {
+  self.allocatable_mask
+}
+
+///|
+pub fn[Tag] BoundedBankData::caller_saved_mask(
+  self : BoundedBankData[Tag],
+) -> RegSetData[Tag] {
+  self.caller_saved_mask
+}
+
+///|
+#doc(hidden)
+pub type BoundedBankUpper[const N : Int] = match N > 256 {
+  true => CompileError["regalloc/typed: BoundedBank capacity N exceeds 256 registers, got ", N]
+  false => BoundedBankData[CapTagOf[N]]
+}
+
+///|
+/// Compile-time-capacity-bounded opaque bank specification backed by
+/// `RegSet[N]` bitsets (`1 <= N <= 256`; distinct capacities are statically
+/// incompatible types).
+pub type BoundedBank[const N : Int] = match N <= 0 {
+  true => CompileError["regalloc/typed: BoundedBank capacity N must be > 0, got ", N]
+  false => BoundedBankUpper[N]
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] bounded_bank_rt(
+  cap : Int32,
+  reg_class : @regalloc.RegClass,
+  preferred : Array[Int32],
+  non_preferred : Array[Int32],
+  caller_saved : Array[Int32],
+  scratch : Int32,
+  tag : Tag,
+) -> BoundedBankData[Tag] raise @regalloc.RegAllocError {
+  if scratch < 0 || scratch >= cap {
+    raise @regalloc.InvalidProgram(
+      @fmt.format!(
+        "scratch register {} out of bounds for bank capacity {}",
+        scratch,
+        cap,
+      ),
+    )
+  }
+  let pref_copy = preferred.copy()
+  let non_pref_copy = non_preferred.copy()
+  let caller_copy = caller_saved.copy()
+  let mut alloc_mask : RegSetData[Tag] = regset_empty_rt(cap, tag)
+  for r in pref_copy {
+    if regset_contains_rt(alloc_mask, cap, r, tag) {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!("duplicate register {} in preferred bank pool", r),
+      )
+    }
+    alloc_mask = regset_insert_rt(alloc_mask, cap, r, tag)
+  }
+  for r in non_pref_copy {
+    if regset_contains_rt(alloc_mask, cap, r, tag) {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!("duplicate register {} in non_preferred bank pool", r),
+      )
+    }
+    alloc_mask = regset_insert_rt(alloc_mask, cap, r, tag)
+  }
+  if regset_contains_rt(alloc_mask, cap, scratch, tag) {
+    raise @regalloc.InvalidProgram(
+      @fmt.format!(
+        "scratch register {} must not appear in allocatable pool",
+        scratch,
+      ),
+    )
+  }
+  let mut caller_mask : RegSetData[Tag] = regset_empty_rt(cap, tag)
+  for r in caller_copy {
+    if regset_contains_rt(caller_mask, cap, r, tag) {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!("duplicate register {} in caller_saved bank pool", r),
+      )
+    }
+    caller_mask = regset_insert_rt(caller_mask, cap, r, tag)
+  }
+  if !regset_is_subset_rt(caller_mask, alloc_mask, cap, tag) {
+    raise @regalloc.InvalidProgram(
+      "caller_saved must be a subset of allocatable bank registers",
+    )
+  }
+  BoundedBankData::{
+    reg_class,
+    capacity: cap,
+    preferred: pref_copy,
+    non_preferred: non_pref_copy,
+    caller_saved: caller_copy,
+    scratch,
+    allocatable_mask: alloc_mask,
+    caller_saved_mask: caller_mask,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] bounded_bank_to_spec_rt(
+  b : BoundedBankData[Tag],
+  tag : Tag,
+) -> BankSpec {
+  ignore(tag)
+  {
+    reg_class: b.reg_class,
+    capacity: b.capacity,
+    preferred: b.preferred.copy(),
+    non_preferred: b.non_preferred.copy(),
+    caller_saved: b.caller_saved.copy(),
+    scratch: b.scratch,
+  }
+}
+
+///|
+/// Constructs a `BoundedBank[N]`, validating every register index and scratch
+/// index against compile-time bank capacity `N` (`ValidBankCap[N]`), rejecting
+/// duplicates across all pools (including `caller_saved`), and building its
+/// `RegSet[N]` masks.
+#graft.monomorph
+pub fn[const N : Int] bounded_bank(
+  reg_class~ : @regalloc.RegClass,
+  preferred~ : Array[Int32],
+  non_preferred~ : Array[Int32] = [],
+  caller_saved~ : Array[Int32] = [],
+  scratch~ : Int32,
+) -> BoundedBank[N] raise @regalloc.RegAllocError {
+  bounded_bank_rt(
+    checked_cap[N](),
+    reg_class,
+    preferred,
+    non_preferred,
+    caller_saved,
+    scratch,
+    cap_tag[N](),
+  )
+}
+
+///|
+/// Converts a `BoundedBank[N]` into a monomorphic `BankSpec` for inclusion in
+/// `pub(all) struct` machine descriptors.
+#graft.monomorph
+pub fn[const N : Int] bounded_bank_to_spec(b : BoundedBank[N]) -> BankSpec {
+  bounded_bank_to_spec_rt(b, cap_tag[N]())
+}
+
+///|
+/// Match Type projecting any machine descriptor `NamedTuple` row `R` into a
+/// same-labeled `NamedTuple` row of `BankAuditEntry` reports.
+pub type BankAuditRow[R : NamedTuple] = match R {
+  #() => #()
+  #(K : _, ..Rest) => #(K : BankAuditEntry, ..BankAuditRow[Rest])
+}
+
+///|
+#doc(hidden)
+pub struct MachineValidator {
+  mut has_int : Bool
+  mut has_float : Bool
+  mut has_vec : Bool
+  mut pref_int : Array[@regalloc.PReg]
+  mut non_pref_int : Array[@regalloc.PReg]
+  mut caller_int : Array[@regalloc.PReg]
+  mut scratch_int : @regalloc.PReg
+  mut pref_float : Array[@regalloc.PReg]
+  mut non_pref_float : Array[@regalloc.PReg]
+  mut caller_float : Array[@regalloc.PReg]
+  mut scratch_float : @regalloc.PReg
+  mut pref_vec : Array[@regalloc.PReg]
+  mut non_pref_vec : Array[@regalloc.PReg]
+  mut caller_vec : Array[@regalloc.PReg]
+  mut scratch_vec : @regalloc.PReg
+}
+
+///|
+#doc(hidden)
+pub fn MachineValidator::new() -> MachineValidator {
+  {
+    has_int: false,
+    has_float: false,
+    has_vec: false,
+    pref_int: [],
+    non_pref_int: [],
+    caller_int: [],
+    scratch_int: @regalloc.PReg::int(30),
+    pref_float: [],
+    non_pref_float: [],
+    caller_float: [],
+    scratch_float: @regalloc.PReg::float(31),
+    pref_vec: [],
+    non_pref_vec: [],
+    caller_vec: [],
+    scratch_vec: @regalloc.PReg::vec(31),
+  }
+}
+
+///|
+fn mk_pregs(
+  cls : @regalloc.RegClass,
+  indices : Array[Int32],
+) -> Array[@regalloc.PReg] {
+  let out : Array[@regalloc.PReg] = Array(capacity=indices.length())
+  for idx in indices {
+    out.push(@regalloc.PReg::new(cls, idx))
+  }
+  out
+}
+
+///|
+#doc(hidden)
+pub fn[D : MachineBankSpec] MachineValidator::record_bank(
+  self : MachineValidator,
+  label : String,
+  spec : D,
+) -> BankAuditEntry raise @regalloc.RegAllocError {
+  let info = MachineBankSpec::bank_info(spec)
+  if info.capacity <= 0 || info.capacity > 256 {
+    raise @regalloc.InvalidProgram(
+      @fmt.format!(
+        "bank '{}' capacity {} must be in 1..=256",
+        label,
+        info.capacity,
+      ),
+    )
+  }
+  if info.scratch < 0 || info.scratch >= info.capacity {
+    raise @regalloc.InvalidProgram(
+      @fmt.format!(
+        "bank '{}' scratch register {} out of bounds (capacity {})",
+        label,
+        info.scratch,
+        info.capacity,
+      ),
+    )
+  }
+  let seen : Map[Int32, Bool] = Map([])
+  for r in info.preferred {
+    if r < 0 || r >= info.capacity {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!(
+          "bank '{}' preferred register {} out of bounds (capacity {})",
+          label,
+          r,
+          info.capacity,
+        ),
+      )
+    }
+    if r == info.scratch {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!(
+          "bank '{}' scratch register {} appears in preferred pool",
+          label,
+          r,
+        ),
+      )
+    }
+    if seen.contains(r) {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!(
+          "bank '{}' duplicate register {} in allocatable pool",
+          label,
+          r,
+        ),
+      )
+    }
+    seen[r] = true
+  }
+  for r in info.non_preferred {
+    if r < 0 || r >= info.capacity {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!(
+          "bank '{}' non_preferred register {} out of bounds (capacity {})",
+          label,
+          r,
+          info.capacity,
+        ),
+      )
+    }
+    if r == info.scratch {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!(
+          "bank '{}' scratch register {} appears in non_preferred pool",
+          label,
+          r,
+        ),
+      )
+    }
+    if seen.contains(r) {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!(
+          "bank '{}' duplicate register {} in allocatable pool",
+          label,
+          r,
+        ),
+      )
+    }
+    seen[r] = true
+  }
+  let seen_caller : Map[Int32, Bool] = Map([])
+  for r in info.caller_saved {
+    if !seen.contains(r) {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!(
+          "bank '{}' caller_saved register {} is not in allocatable pool",
+          label,
+          r,
+        ),
+      )
+    }
+    if seen_caller.contains(r) {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!(
+          "bank '{}' duplicate register {} in caller_saved pool",
+          label,
+          r,
+        ),
+      )
+    }
+    seen_caller[r] = true
+  }
+  let pref = mk_pregs(info.reg_class, info.preferred)
+  let non_pref = mk_pregs(info.reg_class, info.non_preferred)
+  let caller = mk_pregs(info.reg_class, info.caller_saved)
+  let scratch = @regalloc.PReg::new(info.reg_class, info.scratch)
+  match info.reg_class {
+    Int => {
+      if self.has_int {
+        raise @regalloc.InvalidProgram(
+          @fmt.format!("duplicate Int bank at descriptor field '{}'", label),
+        )
+      }
+      self.has_int = true
+      self.pref_int = pref
+      self.non_pref_int = non_pref
+      self.caller_int = caller
+      self.scratch_int = scratch
+    }
+    Float => {
+      if self.has_float {
+        raise @regalloc.InvalidProgram(
+          @fmt.format!("duplicate Float bank at descriptor field '{}'", label),
+        )
+      }
+      self.has_float = true
+      self.pref_float = pref
+      self.non_pref_float = non_pref
+      self.caller_float = caller
+      self.scratch_float = scratch
+    }
+    Vector => {
+      if self.has_vec {
+        raise @regalloc.InvalidProgram(
+          @fmt.format!("duplicate Vector bank at descriptor field '{}'", label),
+        )
+      }
+      self.has_vec = true
+      self.pref_vec = pref
+      self.non_pref_vec = non_pref
+      self.caller_vec = caller
+      self.scratch_vec = scratch
+    }
+  }
+  let allocatable = info.preferred.length() + info.non_preferred.length()
+  let caller_cnt = seen_caller.length()
+  {
+    reg_class: info.reg_class,
+    capacity: info.capacity,
+    allocatable,
+    caller_saved: caller_cnt,
+    callee_saved: allocatable - caller_cnt,
+    scratch: info.scratch,
+  }
+}
+
+///|
+#doc(hidden)
+pub fn MachineValidator::finish(
+  self : MachineValidator,
+) -> @regalloc.MachineEnv raise @regalloc.RegAllocError {
+  let env = @regalloc.MachineEnv::new(
+    preferred_int=self.pref_int,
+    non_preferred_int=self.non_pref_int,
+    preferred_float=self.pref_float,
+    non_preferred_float=self.non_pref_float,
+    caller_saved_int=self.caller_int,
+    caller_saved_float=self.caller_float,
+    scratch_int=self.scratch_int,
+    scratch_float=self.scratch_float,
+    preferred_vec=self.pref_vec,
+    non_preferred_vec=self.non_pref_vec,
+    caller_saved_vec=self.caller_vec,
+    scratch_vec=self.scratch_vec,
+  )
+  env.validate()
+  env
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] audit_machine_row_into(
+  banks : R,
+  v : MachineValidator,
+) -> BankAuditRow[R] raise @regalloc.RegAllocError where All[R, MachineBankSpec] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (head, rest) = @tuple.split_head(banks)
+      let entry = v.record_bank(@tuple.label_name[K](), head)
+      @tuple.cons_named[K](entry, audit_machine_row_into[Rest](rest, v))
+    }
+  }
+}
+
+///|
+/// Validates a `NamedTuple` row of `MachineBankSpec` entries, returning the
+/// validated `@regalloc.MachineEnv` alongside a typed `BankAuditRow[Banks]`.
+#graft.monomorph
+pub fn[Banks : NamedTuple] validate_machine_row(banks : Banks) -> #(
+  env : @regalloc.MachineEnv,
+  audit : BankAuditRow[Banks],
+) raise @regalloc.RegAllocError where All[Banks, MachineBankSpec] {
+  let v = MachineValidator::new()
+  let audit = audit_machine_row_into[Banks](banks, v)
+  let env = v.finish()
+  #(env~, audit~)
+}
+
+///|
+/// Validates any accessible `pub(all) struct` target machine descriptor `T` via
+/// `FromStruct[T]` + `All[FromStruct[T], MachineBankSpec]`, rejecting invalid
+/// capacities, out-of-bounds registers, scratch collisions, duplicate pools, or
+/// non-subset `caller_saved` sets.
+#graft.monomorph
+pub fn[T] validate_machine_struct(desc : T) -> #(
+  env : @regalloc.MachineEnv,
+  audit : BankAuditRow[FromStruct[T]],
+) raise @regalloc.RegAllocError where All[FromStruct[T], MachineBankSpec] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => validate_machine_row[R](@tuple.from_struct(desc))
+    _ =>
+      @graft.compile_error!(
+        "validate_machine_struct requires a pub(all) record struct whose fields implement MachineBankSpec",
+      )
+  }
+}
+
+///|
+/// Validates `desc` via `FromStruct[T]` + `All` and allocates `prog` under the
+/// resulting `MachineEnv` with compile-time `const VERIFY : Bool` dispatch.
+#graft.monomorph
+pub fn[T, const VERIFY : Bool] allocate_machine_struct(
+  desc : T,
+  prog : @regalloc.Program,
+) -> #(
+  output : @regalloc.AllocOutput,
+  audit : BankAuditRow[FromStruct[T]],
+) raise @regalloc.RegAllocError where All[FromStruct[T], MachineBankSpec] {
+  let validated = validate_machine_struct[T](desc)
+  let output = #inline match VERIFY {
+    true => @regalloc.allocate_and_verify(prog, validated.env)
+    false => @regalloc.allocate(prog, validated.env)
+  }
+  #(output~, audit = validated.audit)
+}
+
+///|
+/// Cross-package `FromStruct[T]` + `All` bridge validating any `pub(all) struct`
+/// composed of `@isa.BankConfig[B]` fields into a `@regalloc.MachineEnv`.
+#graft.monomorph
+pub fn[T] validate_isa_machine_struct(
+  spec : T,
+) -> @regalloc.MachineEnv raise @regalloc.RegAllocError where All[FromStruct[T], @isa.BankDescriptor] {
+  @isa.bank_env_from_struct[T](spec)
+}

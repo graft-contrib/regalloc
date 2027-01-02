@@ -1,0 +1,150 @@
+///|
+/// Match Types + `#graft.monomorph` + `const Bool` compile-time
+/// verification-policy dispatch over `@abi.TargetIsa` targets (`X86_64Isa`,
+/// `AArch64Isa`), plus typed `NamedTuple` bank-row builders for each ISA.
+
+///|
+/// Compile-time Match Type mapping a concrete built-in ISA to its `PReg` type.
+pub type IsaPReg[I] = match I {
+  @abi.X86_64Isa => @abi.X86PReg
+  @abi.AArch64Isa => @abi.Arm64PReg
+  Other => CompileError["regalloc/isa: unsupported ISA for IsaPReg: ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping a concrete built-in ISA to its `Func` type.
+pub type IsaFunc[I] = match I {
+  @abi.X86_64Isa => @abi.X86Func
+  @abi.AArch64Isa => @abi.Arm64Func
+  Other => CompileError["regalloc/isa: unsupported ISA for IsaFunc: ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping a concrete built-in ISA to its `ABI` type.
+pub type IsaAbi[I] = match I {
+  @abi.X86_64Isa => @abi.X86Abi
+  @abi.AArch64Isa => @abi.Arm64Abi
+  Other => CompileError["regalloc/isa: unsupported ISA for IsaAbi: ", Other]
+}
+
+///|
+/// Compile-time Match Type mapping a concrete built-in ISA to its `RegClass`.
+pub type IsaRegClass[I] = match I {
+  @abi.X86_64Isa => @abi.X86RegClass
+  @abi.AArch64Isa => @abi.Arm64RegClass
+  Other => CompileError["regalloc/isa: unsupported ISA for IsaRegClass: ", Other]
+}
+
+///|
+/// Lifts an array of erased `@regalloc.PReg` handles into bank-typed
+/// `TypedPReg[B]` handles, preserving each register's hardware index.
+pub fn[B : RegBank] lift_typed_pregs(
+  xs : Array[@regalloc.PReg],
+) -> Array[TypedPReg[B]] {
+  let out : Array[TypedPReg[B]] = Array(capacity=xs.length())
+  let mut i = 0
+  while i < xs.length() {
+    out.push(TypedPReg::new(xs[i].index))
+    i += 1
+  }
+  out
+}
+
+///|
+/// Lifts a canonical `@regalloc.MachineEnv` into the typed 3-bank `NamedTuple`
+/// row (`gpr`, `fpr`, `vec`), keeping hardware ABI tables defined in one place
+/// (`@abi.X86_64Isa::env_for` / `@abi.AArch64Isa::env_for`).
+#graft.monomorph
+pub fn bank_row_from_env(env : @regalloc.MachineEnv) -> #(
+  gpr : BankConfig[GprBank],
+  fpr : BankConfig[FprBank],
+  vec : BankConfig[VecBank],
+) {
+  let gpr : BankConfig[GprBank] = BankConfig::new(
+    preferred=lift_typed_pregs(env.preferred_int),
+    non_preferred=lift_typed_pregs(env.non_preferred_int),
+    caller_saved=lift_typed_pregs(env.caller_saved_int),
+    scratch=TypedPReg::new(env.scratch_int.index),
+  )
+  let fpr : BankConfig[FprBank] = BankConfig::new(
+    preferred=lift_typed_pregs(env.preferred_float),
+    non_preferred=lift_typed_pregs(env.non_preferred_float),
+    caller_saved=lift_typed_pregs(env.caller_saved_float),
+    scratch=TypedPReg::new(env.scratch_float.index),
+  )
+  let vec : BankConfig[VecBank] = BankConfig::new(
+    preferred=lift_typed_pregs(env.preferred_vec),
+    non_preferred=lift_typed_pregs(env.non_preferred_vec),
+    caller_saved=lift_typed_pregs(env.caller_saved_vec),
+    scratch=TypedPReg::new(env.scratch_vec.index),
+  )
+  #(gpr = gpr, fpr = fpr, vec = vec)
+}
+
+///|
+/// Returns the strongly-typed `NamedTuple` register bank row for `X86_64Isa`
+/// under `abi` (`SysV` or `Win64`), derived directly from `X86_64Isa::env_for`.
+#graft.monomorph
+pub fn x86_64_bank_row(abi : @abi.X86Abi) -> #(
+  gpr : BankConfig[GprBank],
+  fpr : BankConfig[FprBank],
+  vec : BankConfig[VecBank],
+) {
+  bank_row_from_env(@abi.X86_64Isa::new().env_for(abi))
+}
+
+///|
+/// Returns the strongly-typed `NamedTuple` register bank row for `AArch64Isa`
+/// under AAPCS64, derived directly from `AArch64Isa::env_for`.
+#graft.monomorph
+pub fn aarch64_bank_row(abi : @abi.Arm64Abi) -> #(
+  gpr : BankConfig[GprBank],
+  fpr : BankConfig[FprBank],
+  vec : BankConfig[VecBank],
+) {
+  bank_row_from_env(@abi.AArch64Isa::new().env_for(abi))
+}
+
+///|
+/// Lowers an ISA-native register class (`I::RegClass`) to `@regalloc.RegClass`
+/// with zero boxing via `#graft.monomorph`.
+#graft.monomorph
+pub fn[I : @abi.TargetIsa] isa_reg_class(
+  isa : I,
+  cls : I::RegClass,
+) -> @regalloc.RegClass {
+  isa.reg_class(cls)
+}
+
+///|
+/// `#graft.monomorph` ISA-specialized register allocation pipeline for any
+/// `@abi.TargetIsa` with compile-time `const VERIFY : Bool` verification dispatch.
+#graft.monomorph
+pub fn[I : @abi.TargetIsa, const VERIFY : Bool] allocate_isa(
+  isa : I,
+  abi : I::ABI,
+  func : I::Func,
+) -> @abi.IsaAllocOutput[I::PReg] raise @regalloc.RegAllocError {
+  let env = isa.env_for(abi)
+  let prog = isa.lower_func(func)
+  let out = #inline match VERIFY {
+    true => @regalloc.allocate_and_verify(prog, env)
+    false => @regalloc.allocate(prog, env)
+  }
+  @abi.build_isa_output(isa.isa_name(), out, fn(p) { isa.decode(p) })
+}
+
+///|
+/// Extracts the ISA-native physical register assigned to operand `op_idx` of
+/// `block[inst_idx]`, monomorphized with zero dictionary overhead.
+#graft.monomorph
+pub fn[I : @abi.TargetIsa] decode_inst_preg(
+  isa : I,
+  res : @abi.IsaAllocOutput[I::PReg],
+  block : @regalloc.BlockId,
+  inst_idx : Int32,
+  op_idx : Int32,
+) -> I::PReg raise @regalloc.RegAllocError {
+  let p = res.output.inst_reg(block, inst_idx, op_idx)
+  isa.decode(p)
+}

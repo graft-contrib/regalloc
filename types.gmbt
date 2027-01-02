@@ -1,0 +1,337 @@
+///|
+/// Register class separating general-purpose integer, scalar floating-point, and vector/SIMD banks.
+#derive(Debug, Eq, Hash)
+pub(all) enum RegClass {
+  Int
+  Float
+  Vector
+}
+
+///|
+/// Physical machine register identified by class and backend-defined index.
+#@regalloc_gen.classed_handle(ctors="int,float,vec")
+#derive(Debug, Eq, Hash)
+pub struct PReg {
+  class : RegClass
+  index : Int32
+}
+
+///|
+/// Virtual register in linear VCode.
+#@regalloc_gen.classed_handle(ctors="int,float,vec")
+#derive(Debug, Eq, Hash)
+pub struct VReg {
+  id : Int32
+  class : RegClass
+}
+
+///|
+/// Dedicated spill slot index inside the allocated frame.
+#@regalloc_gen.classed_handle()
+#derive(Debug, Eq, Hash)
+pub struct SpillSlot {
+  index : Int32
+  class : RegClass
+}
+
+///|
+/// Concrete storage assignment for an operand or virtual register.
+#derive(Debug, Eq, Hash)
+pub(all) enum Allocation {
+  Reg(PReg)
+  Stack(SpillSlot)
+}
+
+///|
+pub fn Allocation::class(self : Allocation) -> RegClass {
+  match self {
+    Reg(p) => p.class
+    Stack(s) => s.class
+  }
+}
+
+///|
+pub fn Allocation::is_reg(self : Allocation) -> Bool {
+  self is Reg(_)
+}
+
+///|
+pub fn Allocation::is_stack(self : Allocation) -> Bool {
+  self is Stack(_)
+}
+
+///|
+/// Register constraint attached to an instruction operand.
+#derive(Debug, Eq)
+pub(all) enum Constraint {
+  AnyReg
+  Any
+  FixedReg(PReg)
+  ReuseInput(Int32)
+}
+
+///|
+/// Single operand occurrence in a VCode instruction.
+#@regalloc_gen.operand_ctors()
+#derive(Debug, Eq)
+pub(all) enum Operand {
+  Use(VReg, Constraint)
+  Def(VReg, Constraint)
+  EarlyDef(VReg, Constraint)
+  Temp(RegClass)
+  Clobber(PReg)
+}
+
+///|
+/// VCode instruction metadata.
+#derive(Debug, Eq)
+pub struct Inst {
+  operands : Array[Operand]
+  is_call : Bool
+  is_safepoint : Bool
+}
+
+///|
+pub fn Inst::new(
+  operands : Array[Operand],
+  is_call~ : Bool = false,
+  is_safepoint~ : Bool = false,
+) -> Inst {
+  { operands, is_call, is_safepoint, }
+}
+
+///|
+/// Basic-block identifier inside a `Program`.
+#@regalloc_gen.index_handle()
+#valtype
+#derive(Debug, Eq, Hash)
+pub struct BlockId {
+  id : Int32
+}
+
+///|
+/// Internal dense instruction index inside a basic block.
+#@regalloc_gen.index_handle()
+#valtype
+priv struct InstId {
+  id : Int32
+}
+
+///|
+/// Internal dense Wimmer-Franz sub-instruction program point (`2*pos` Use, `2*pos+1` Def).
+#@regalloc_gen.index_handle(prog_point=true)
+#valtype
+priv struct ProgPoint {
+  slot : Int32
+}
+
+///|
+/// Outgoing CFG edge targeting `block` with parallel block-parameter `args`.
+#derive(Debug, Eq)
+pub struct BranchTarget {
+  block : BlockId
+  args : Array[VReg]
+}
+
+///|
+pub fn BranchTarget::new(
+  block : BlockId,
+  args~ : Array[VReg] = [],
+) -> BranchTarget {
+  { block, args, }
+}
+
+///|
+/// Single basic block with SSA block parameters, linear instructions, outgoing
+/// branch edges, and optional loop nesting depth hint for spill weighting.
+#derive(Debug, Eq)
+pub struct Block {
+  params : Array[VReg]
+  insts : Array[Inst]
+  succs : Array[BranchTarget]
+  loop_depth : Int32
+}
+
+///|
+pub fn Block::new(
+  params~ : Array[VReg] = [],
+  insts~ : Array[Inst],
+  succs~ : Array[BranchTarget] = [],
+  loop_depth~ : Int32 = 0,
+) -> Block {
+  { params, insts, succs, loop_depth, }
+}
+
+///|
+/// Requests concrete location tracking of `live` virtual registers at `inst_idx`.
+#derive(Debug, Eq)
+pub struct SnapshotReq {
+  inst_idx : Int32
+  live : Array[VReg]
+}
+
+///|
+pub fn SnapshotReq::new(inst_idx : Int32, live : Array[VReg]) -> SnapshotReq {
+  { inst_idx, live, }
+}
+
+///|
+/// Target register bank specification supplied to the allocator.
+#derive(Debug, Eq)
+pub struct MachineEnv {
+  preferred_int : Array[PReg]
+  non_preferred_int : Array[PReg]
+  preferred_float : Array[PReg]
+  non_preferred_float : Array[PReg]
+  preferred_vec : Array[PReg]
+  non_preferred_vec : Array[PReg]
+  caller_saved_int : Array[PReg]
+  caller_saved_float : Array[PReg]
+  caller_saved_vec : Array[PReg]
+  scratch_int : PReg
+  scratch_float : PReg
+  scratch_vec : PReg
+}
+
+///|
+pub fn MachineEnv::new(
+  preferred_int~ : Array[PReg],
+  non_preferred_int~ : Array[PReg],
+  preferred_float~ : Array[PReg],
+  non_preferred_float~ : Array[PReg],
+  caller_saved_int~ : Array[PReg],
+  caller_saved_float~ : Array[PReg],
+  scratch_int~ : PReg,
+  scratch_float~ : PReg,
+  preferred_vec~ : Array[PReg] = [],
+  non_preferred_vec~ : Array[PReg] = [],
+  caller_saved_vec~ : Array[PReg] = [],
+  scratch_vec~ : PReg = PReg::vec(31),
+) -> MachineEnv {
+  {
+    preferred_int,
+    non_preferred_int,
+    preferred_float,
+    non_preferred_float,
+    preferred_vec,
+    non_preferred_vec,
+    caller_saved_int,
+    caller_saved_float,
+    caller_saved_vec,
+    scratch_int,
+    scratch_float,
+    scratch_vec,
+  }
+}
+
+///|
+/// Validates that scratch registers do not collide with allocatable pools,
+/// classes match, and no pool contains duplicate registers.
+pub fn MachineEnv::validate(self : MachineEnv) -> Unit raise RegAllocError {
+  given env : MachineEnv = self
+  validate_env()
+}
+
+///|
+const EnvBankMethods = @regalloc_gen.env_bank_methods! {
+  int: integer;
+  float: floating-point;
+  vec: vector;
+}
+
+///|
+/// Data-movement edit emitted around instructions or at loop boundaries.
+#derive(Debug, Eq)
+pub(all) enum Edit {
+  Move(Allocation, Allocation) // (src, dst)
+}
+
+///|
+/// Position relative to an instruction index where an `Edit` executes.
+#derive(Debug, Eq)
+pub(all) enum EditPoint {
+  Before(Int32)
+  After(Int32)
+}
+
+///|
+/// General control-flow-graph program using SSA block parameters (no phi pseudo-ops).
+#derive(Debug, Eq)
+pub struct Program {
+  num_vregs : Int32
+  vreg_classes : Array[RegClass]
+  blocks : Array[Block]
+  entry : BlockId
+  snapshots : Array[(BlockId, SnapshotReq)]
+  remat_vregs : Array[VReg]
+  gc_vregs : Array[VReg]
+}
+
+///|
+pub fn Program::new(
+  num_vregs~ : Int32,
+  vreg_classes~ : Array[RegClass],
+  blocks~ : Array[Block],
+  entry~ : BlockId = BlockId::new(0),
+  snapshots~ : Array[(BlockId, SnapshotReq)] = [],
+  remat_vregs~ : Array[VReg] = [],
+  gc_vregs~ : Array[VReg] = [],
+) -> Program {
+  { num_vregs, vreg_classes, blocks, entry, snapshots, remat_vregs, gc_vregs, }
+}
+
+///|
+/// Concrete stack-map entry listing every live GC reference at a safepoint instruction.
+#derive(Debug, Eq)
+pub struct SafepointMap {
+  block : BlockId
+  inst_idx : Int32
+  live_regs : Array[PReg]
+  live_slots : Array[SpillSlot]
+}
+
+///|
+/// Register allocation output for a `Program`, including per-edge parallel
+/// move schedules (`edge_moves[block_id][succ_idx]`).
+#derive(Debug, Eq)
+pub struct AllocOutput {
+  block_inst_allocs : Array[Array[Array[Allocation]]]
+  block_edits : Array[Array[(EditPoint, Edit)]]
+  block_remats : Array[Array[(EditPoint, VReg, PReg)]]
+  edge_moves : Array[Array[Array[Edit]]]
+  snapshot_locs : Array[Array[(VReg, Allocation)]]
+  safepoints : Array[SafepointMap]
+  home_locs : Array[Allocation?]
+  num_int_spills : Int32
+  num_float_spills : Int32
+  num_vec_spills : Int32
+  num_splits : Int32
+  used_callee_saved : Array[PReg]
+}
+
+///|
+/// Errors raised by invalid input programs, exhausted register pools, or verifier failures.
+#derive(Debug, Eq)
+pub(all) suberror RegAllocError {
+  InvalidProgram(String)
+  OutOfRegisters(String)
+  VerificationFailed(String)
+}
+
+///|
+pub fn RegAllocError::message(self : RegAllocError) -> String {
+  match self {
+    InvalidProgram(msg) => @fmt.format!("invalid regalloc program: {}", msg)
+    OutOfRegisters(msg) => @fmt.format!("out of registers: {}", msg)
+    VerificationFailed(msg) =>
+      @fmt.format!("regalloc verification failed: {}", msg)
+  }
+}
+
+///|
+pub impl Show for RegAllocError with fn output(self, logger) {
+  logger.write_string(self.message())
+}
+
+///|
+pub extend RegAllocError with Show::{to_string}

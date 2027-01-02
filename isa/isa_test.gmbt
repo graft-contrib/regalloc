@@ -1,0 +1,257 @@
+///|
+#valtype
+#derive(Eq, Hash, Debug)
+struct CustomAddrBank {}
+
+///|
+impl @isa.RegBank for CustomAddrBank with bank_tag() {
+  { tag: CustomAddrBank::{ }, reg_class: @regalloc.Int, name: "addr", }
+}
+
+///|
+fn build_multi_bank_loop() -> (
+  @regalloc.Program,
+  @regalloc.BlockId,
+  @regalloc.BlockId,
+) raise @regalloc.RegAllocError {
+  given ir : @isa.TypedIrBuilder = @isa.TypedIrBuilder::new()
+  let entry = @isa.new_block()
+  let hdr = @isa.new_loop_block(1)
+  let exit_blk = @isa.new_block()
+
+  let init_g : @isa.TypedVReg[@isa.GprBank] = @isa.new_vreg()
+  let gc_ref : @isa.TypedVReg[@isa.GprBank] = @isa.new_gc_gpr()
+  let init_f : @isa.TypedVReg[@isa.FprBank] = @isa.new_vreg()
+  let init_v : @isa.TypedVReg[@isa.VecBank] = @isa.new_vreg()
+  let remat_c : @isa.TypedVReg[@isa.GprBank] = @isa.new_remat()
+
+  let acc_g : @isa.TypedVReg[@isa.GprBank] = @isa.add_param(hdr)
+  let acc_f : @isa.TypedVReg[@isa.FprBank] = @isa.add_param(hdr)
+  let next_g : @isa.TypedVReg[@isa.GprBank] = @isa.new_vreg()
+  let next_f : @isa.TypedVReg[@isa.FprBank] = @isa.new_vreg()
+  let call_ret : @isa.TypedVReg[@isa.GprBank] = @isa.new_vreg()
+
+  {
+    given _blk : @regalloc.BlockId = entry
+    let _ = @isa.emit_ops(
+      [
+        @isa.def_reg(init_g),
+        @isa.def_reg(gc_ref),
+        @isa.def_reg(init_f),
+        @isa.def_reg(init_v),
+        @isa.def_reg(remat_c),
+      ],
+    )
+    @isa.branch_args(hdr, [init_g.erased(), init_f.erased()])
+  }
+
+  {
+    given _blk : @regalloc.BlockId = hdr
+    let _ = @isa.emit_ops(
+      [@isa.use_reg(acc_g), @isa.use_reg(remat_c), @isa.def_reuse(next_g, 0)],
+    )
+    let sp_idx = @isa.emit_call_safepoint(
+      [
+        @isa.use_reg(acc_f),
+        @isa.use_reg(init_v),
+        @isa.def_fixed(call_ret, @isa.TypedPReg::new(0)),
+      ],
+    )
+    @isa.snapshot(sp_idx, [next_g.erased(), gc_ref.erased()])
+    let _ = @isa.emit_ops([@isa.use_reg(acc_f), @isa.def_reuse(next_f, 0)])
+    @isa.branch_args(hdr, [next_g.erased(), next_f.erased()])
+    @isa.branch_to(exit_blk)
+  }
+
+  {
+    given _blk : @regalloc.BlockId = exit_blk
+    let _ = @isa.emit_ops(
+      [
+        @isa.use_reg(gc_ref),
+        @isa.use_reg(next_g),
+        @isa.use_reg(next_f),
+        @isa.use_reg(init_v),
+        @isa.use_reg(call_ret),
+      ],
+    )
+  }
+
+  (@isa.build_program(), hdr, exit_blk)
+}
+
+///|
+test "monomorphized allocate_isa with const VERIFY=true and VERIFY=false on X86_64 and AArch64" {
+  let (prog, hdr, exit_blk) = build_multi_bank_loop()
+
+  // x86-64 SysV (verified at compile-time VERIFY=true)
+  let x86 = @abi.X86_64Isa::new()
+  let x86_res = @isa.allocate_isa[@abi.X86_64Isa, true](
+    x86,
+    @abi.SysV,
+    @abi.X86Func::new("loop_x86", prog),
+  )
+  assert_eq(x86_res.isa_name, "x86_64")
+  let call_ret_reg = @isa.decode_inst_preg[@abi.X86_64Isa](
+    x86,
+    x86_res,
+    hdr,
+    1,
+    2,
+  )
+  assert_eq(call_ret_reg, @abi.X86PReg::rax())
+  assert_eq(x86_res.output.safepoints.length(), 1)
+
+  // x86-64 Win64 (VERIFY=false fast path, then independently verified).
+  let win_fast = @isa.allocate_isa[@abi.X86_64Isa, false](
+    x86,
+    @abi.Win64,
+    @abi.X86Func::new("loop_win64", prog),
+  )
+  @regalloc.verify(prog, x86.env_for(@abi.Win64), win_fast.output)
+  // Win64 preserves GPRs and XMM6..14 across calls, while AVX YMM is caller-saved.
+  assert_eq(win_fast.output.num_int_spills, 0)
+  assert_eq(win_fast.output.num_float_spills, 0)
+  assert_eq(win_fast.output.num_vec_spills, 1)
+
+  // AArch64 AAPCS64 (verified at compile-time VERIFY=true)
+  let arm = @abi.AArch64Isa::new()
+  let arm_res = @isa.allocate_isa[@abi.AArch64Isa, true](
+    arm,
+    @abi.Aapcs64,
+    @abi.Arm64Func::new("loop_arm64", prog),
+  )
+  assert_eq(arm_res.isa_name, "aarch64")
+  let arm_ret = @isa.decode_inst_preg[@abi.AArch64Isa](arm, arm_res, hdr, 1, 2)
+  assert_eq(arm_ret, @abi.X(0))
+
+  // Bank-typed register extraction on exit block
+  let exit_g : @isa.TypedPReg[@isa.GprBank] = @isa.inst_typed_reg(
+    arm_res.output,
+    exit_blk,
+    0,
+    0,
+  )
+  let exit_f : @isa.TypedPReg[@isa.FprBank] = @isa.inst_typed_reg(
+    arm_res.output,
+    exit_blk,
+    0,
+    2,
+  )
+  let exit_v : @isa.TypedPReg[@isa.VecBank] = @isa.inst_typed_reg(
+    arm_res.output,
+    exit_blk,
+    0,
+    3,
+  )
+  assert_eq(exit_g.erased().class, @regalloc.Int)
+  assert_eq(exit_f.erased().class, @regalloc.Float)
+  assert_eq(exit_v.erased().class, @regalloc.Vector)
+
+  // Bank mismatch check in inst_typed_reg rejects wrong bank at runtime
+  let wrong_bank = try {
+    let _ : @isa.TypedPReg[@isa.FprBank] = @isa.inst_typed_reg(
+      arm_res.output,
+      exit_blk,
+      0,
+      0,
+    )
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+  assert_true(wrong_bank)
+}
+
+///|
+test "bank-typed resolve_bank_moves breaks cycles within GprBank and FprBank" {
+  let r0 : @isa.TypedLoc[@isa.GprBank] = @isa.Phys(@isa.TypedPReg::new(0))
+  let r1 : @isa.TypedLoc[@isa.GprBank] = @isa.Phys(@isa.TypedPReg::new(1))
+  let s0 : @isa.TypedLoc[@isa.GprBank] = @isa.Spill(@isa.TypedSpill::new(0))
+  let sc : @isa.TypedPReg[@isa.GprBank] = @isa.TypedPReg::new(11)
+  let edits = @isa.resolve_bank_moves([(r0, r1), (r1, s0), (s0, r0)], sc)
+  let state = Map::from_array(
+    [(r0.erased(), 10), (r1.erased(), 20), (s0.erased(), 30)],
+  )
+  for ed in edits {
+    match ed {
+      @regalloc.Move(src, dst) => state[dst] = state.get(src).unwrap()
+    }
+  }
+  assert_eq(state.get(r1.erased()), Some(10))
+  assert_eq(state.get(s0.erased()), Some(20))
+  assert_eq(state.get(r0.erased()), Some(30))
+}
+
+///|
+test "Match Types BankTagOf, BankVReg, BankPReg, and IsaRegClass resolve and compose accurately" {
+  // Direct BankTagOf projection from BankConfig[B]
+  let gpr_tag : @isa.BankTagOf[@isa.BankConfig[@isa.GprBank]] = @isa.GprBank::{ }
+  let fpr_tag : @isa.BankTagOf[@isa.BankConfig[@isa.FprBank]] = @isa.FprBank::{ }
+  let vec_tag : @isa.BankTagOf[@isa.BankConfig[@isa.VecBank]] = @isa.VecBank::{ }
+  assert_eq(gpr_tag, @isa.GprBank::{ })
+  assert_eq(fpr_tag, @isa.FprBank::{ })
+  assert_eq(vec_tag, @isa.VecBank::{ })
+  assert_eq(@isa.bank_reg_class[@isa.GprBank](), @regalloc.Int)
+  assert_eq(@isa.bank_reg_class[@isa.FprBank](), @regalloc.Float)
+  assert_eq(@isa.bank_reg_class[@isa.VecBank](), @regalloc.Vector)
+
+  // BankVReg / BankPReg composing @tuple.FieldType[Banks, K] inside BankTagOf
+  let v_gpr : @isa.BankVReg[#(
+    gpr : @isa.BankConfig[@isa.GprBank],
+    fpr : @isa.BankConfig[@isa.FprBank],
+    vec : @isa.BankConfig[@isa.VecBank],
+  ), "gpr"] = @isa.bank_vreg[#(
+    gpr : @isa.BankConfig[@isa.GprBank],
+    fpr : @isa.BankConfig[@isa.FprBank],
+    vec : @isa.BankConfig[@isa.VecBank],
+  ), "gpr"](4)
+  let p_fpr : @isa.BankPReg[#(
+    gpr : @isa.BankConfig[@isa.GprBank],
+    fpr : @isa.BankConfig[@isa.FprBank],
+    vec : @isa.BankConfig[@isa.VecBank],
+  ), "fpr"] = @isa.bank_preg[#(
+    gpr : @isa.BankConfig[@isa.GprBank],
+    fpr : @isa.BankConfig[@isa.FprBank],
+    vec : @isa.BankConfig[@isa.VecBank],
+  ), "fpr"](7)
+  let p_vec : @isa.BankPReg[#(
+    gpr : @isa.BankConfig[@isa.GprBank],
+    fpr : @isa.BankConfig[@isa.FprBank],
+    vec : @isa.BankConfig[@isa.VecBank],
+  ), "vec"] = @isa.bank_preg[#(
+    gpr : @isa.BankConfig[@isa.GprBank],
+    fpr : @isa.BankConfig[@isa.FprBank],
+    vec : @isa.BankConfig[@isa.VecBank],
+  ), "vec"](2)
+  assert_eq(v_gpr.erased(), @regalloc.VReg::int(4))
+  assert_eq(p_fpr.erased(), @regalloc.PReg::float(7))
+  assert_eq(p_vec.erased(), @regalloc.PReg::vec(2))
+
+  // BankVReg / BankPReg on custom user CustomAddrBank row
+  let v_addr : @isa.BankVReg[#(
+    addr : @isa.BankConfig[CustomAddrBank],
+    fp : @isa.BankConfig[@isa.FprBank],
+  ), "addr"] = @isa.bank_vreg[#(
+    addr : @isa.BankConfig[CustomAddrBank],
+    fp : @isa.BankConfig[@isa.FprBank],
+  ), "addr"](9)
+  assert_eq(v_addr.erased(), @regalloc.VReg::int(9))
+
+  // IsaRegClass Match Type + monomorphized isa_reg_class
+  let x86 = @abi.X86_64Isa::new()
+  let x86_gpr : @isa.IsaRegClass[@abi.X86_64Isa] = @abi.Gpr64
+  let x86_fpr : @isa.IsaRegClass[@abi.X86_64Isa] = @abi.Fpr64
+  let x86_vec : @isa.IsaRegClass[@abi.X86_64Isa] = @abi.Vec256
+  assert_eq(@isa.isa_reg_class[@abi.X86_64Isa](x86, x86_gpr), @regalloc.Int)
+  assert_eq(@isa.isa_reg_class[@abi.X86_64Isa](x86, x86_fpr), @regalloc.Float)
+  assert_eq(@isa.isa_reg_class[@abi.X86_64Isa](x86, x86_vec), @regalloc.Vector)
+
+  let arm = @abi.AArch64Isa::new()
+  let arm_x : @isa.IsaRegClass[@abi.AArch64Isa] = @abi.XReg
+  let arm_d : @isa.IsaRegClass[@abi.AArch64Isa] = @abi.DReg
+  let arm_q : @isa.IsaRegClass[@abi.AArch64Isa] = @abi.QReg
+  assert_eq(@isa.isa_reg_class[@abi.AArch64Isa](arm, arm_x), @regalloc.Int)
+  assert_eq(@isa.isa_reg_class[@abi.AArch64Isa](arm, arm_d), @regalloc.Float)
+  assert_eq(@isa.isa_reg_class[@abi.AArch64Isa](arm, arm_q), @regalloc.Vector)
+}

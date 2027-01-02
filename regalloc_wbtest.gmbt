@@ -1,0 +1,119 @@
+///|
+fn rejects_corrupted(candidate : AllocOutput) using (
+  prog : Program,
+  env : MachineEnv,
+) -> Bool {
+  try {
+    verify(prog, env, candidate)
+    false
+  } catch {
+    VerificationFailed(_) => true
+    _ => false
+  }
+}
+
+///|
+test "verify rejects EarlyDef/Use collision, bare Stack->Stack, OOB slot, and missing callee-saved" {
+  let r0 = PReg::new(.Int, 0)
+  let r1 = PReg::new(.Int, 1)
+  given env : MachineEnv = MachineEnv::new(
+    preferred_int=[r0],
+    non_preferred_int=[r1],
+    preferred_float=[],
+    non_preferred_float=[],
+    caller_saved_int=[r0],
+    caller_saved_float=[],
+    scratch_int=PReg::new(.Int, 30),
+    scratch_float=PReg::new(.Float, 31),
+  )
+  let v0 = VReg::new(0, .Int)
+  let v1 = VReg::new(1, .Int)
+  given prog : Program = Program::new(
+    num_vregs=2,
+    vreg_classes=[Int, Int],
+    blocks=[
+      Block::new(
+        insts=[
+          Inst::new([Def(v0, AnyReg)]),
+          Inst::new([Use(v0, AnyReg), EarlyDef(v1, AnyReg)]),
+        ],
+      ),
+    ],
+  )
+  let good = prog |> allocate(env)
+  verify(prog, env, good)
+
+  let corruptions : Array[#(label : String, output : AllocOutput)] = [
+    #(
+      label = "EarlyDef collides with Use",
+      output = {
+        ..good,
+        block_inst_allocs: [
+          [
+            good.block_inst_allocs[0][0],
+            [good.block_inst_allocs[0][1][0], good.block_inst_allocs[0][1][0]],
+          ],
+        ],
+      },
+    ),
+    #(
+      label = "Bare Stack -> Stack move",
+      output = {
+        ..good,
+        num_int_spills: 2,
+        block_edits: [
+          [
+            (
+              Before(1),
+              Move(
+                Stack(SpillSlot::new(0, .Int)),
+                Stack(SpillSlot::new(1, .Int)),
+              ),
+            ),
+          ],
+        ],
+      },
+    ),
+    #(
+      label = "OOB spill slot index",
+      output = {
+        ..good,
+        num_int_spills: 1,
+        block_edits: [
+          [(Before(1), Move(Stack(SpillSlot::new(5, .Int)), Reg(r0)))],
+        ],
+      },
+    ),
+    #(
+      label = "Callee-saved register written without recording",
+      output = {
+        ..good,
+        block_inst_allocs: [[[Reg(r0)], [Reg(r0), Reg(r1)]]],
+        used_callee_saved: [],
+      },
+    ),
+  ]
+  for case_ in corruptions {
+    let #(label~, output~) = case_
+    assert_true(output |> rejects_corrupted)
+    assert_true(!label.is_empty())
+  }
+}
+
+///|
+test "internal macro-generated dense handles ProgPoint and InstId maintain exact coordinates" {
+  let pt_use = ProgPoint::use_pt(7)
+  let pt_def = ProgPoint::def_pt(7)
+  let iid = InstId::new(7)
+  assert_eq(pt_use.raw(), 14)
+  assert_eq(pt_def.raw(), 15)
+  assert_eq(iid.id, 7)
+  let site : #(vreg : VReg, prog_point : ProgPoint, bank : RegClass) = #(
+    vreg = VReg::int(3),
+    prog_point = pt_use,
+    bank = .Int,
+  )
+  assert_eq(site.vreg.id, 3)
+  assert_eq(site.prog_point.raw(), 14)
+  assert_eq(site.bank, Int)
+}

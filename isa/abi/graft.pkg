@@ -1,0 +1,7 @@
+// Graft type-level API (associated-type TargetIsa, Rank-1 HKT RegFunctor,
+// and #graft.monomorph generic allocation helpers).
+mbt_compat = "off"
+
+uses {
+  "graft-lang/x/fmt/plugin" @fmt,
+}

@@ -1,0 +1,1158 @@
+///|
+priv struct SpillCounter {
+  mut int_slots : Int32
+  mut float_slots : Int32
+  mut vec_slots : Int32
+}
+
+///|
+fn SpillCounter::alloc(self : SpillCounter, cls : RegClass) -> SpillSlot {
+  match cls {
+    Int => {
+      let idx = self.int_slots
+      self.int_slots += 1
+      SpillSlot::new(idx, Int)
+    }
+    Float => {
+      let idx = self.float_slots
+      self.float_slots += 1
+      SpillSlot::new(idx, Float)
+    }
+    Vector => {
+      let idx = self.vec_slots
+      self.vec_slots += 1
+      SpillSlot::new(idx, Vector)
+    }
+  }
+}
+
+///|
+/// Resolves parallel edge moves for every reachable block outgoing edge.
+fn resolve_edge_moves(
+  homes : Array[Allocation?],
+  extra_edge_pairs : Array[Array[Array[(Allocation, Allocation)]]],
+) using (
+  prog : Program,
+  df : LivenessInfo,
+  env : MachineEnv,
+  spills : SpillCounter,
+) -> Array[Array[Array[Edit]]] {
+  given sc : ScratchBank = {
+    int: env.scratch_int,
+    float: env.scratch_float,
+    vec: env.scratch_vec,
+  }
+  let nb = prog.blocks.length()
+  let alloc_fresh_slot = fn(cls : RegClass) -> SpillSlot { spills.alloc(cls) }
+  let edge_moves : Array[Array[Array[Edit]]] = Array(capacity=nb)
+  let mut b = 0
+  while b < nb {
+    let blk_edges : Array[Array[Edit]] = []
+    let succs = prog.blocks[b].succs
+    let mut s = 0
+    while s < succs.length() {
+      if !df.reachable[b] {
+        blk_edges.push([])
+        s += 1
+        continue
+      }
+      let edge = succs[s]
+      let target = prog.blocks[edge.block.id]
+      let pairs : Array[(Allocation, Allocation)] = []
+      let mut k = 0
+      while k < edge.args.length() {
+        let src_v = edge.args[k].id
+        let dst_v = target.params[k].id
+        if homes[src_v] is Some(sl) && homes[dst_v] is Some(dl) && sl != dl {
+          pairs.push((sl, dl))
+        }
+        k += 1
+      }
+      let extras = extra_edge_pairs[b][s]
+      let mut ei = 0
+      while ei < extras.length() {
+        pairs.push(extras[ei])
+        ei += 1
+      }
+      let moves = resolve_parallel_moves_with_tmp(pairs, alloc_fresh_slot)
+      blk_edges.push(moves)
+      s += 1
+    }
+    edge_moves.push(blk_edges)
+    b += 1
+  }
+  edge_moves
+}
+
+///|
+priv struct LegalizedBlocks {
+  block_inst_allocs : Array[Array[Array[Allocation]]]
+  block_edits : Array[Array[(EditPoint, Edit)]]
+  block_remats : Array[Array[(EditPoint, VReg, PReg)]]
+  saved_at_blk_inst : Array[Array[Map[PReg, SpillSlot]]]
+  safepoints : Array[SafepointMap]
+  num_splits : Int32
+}
+
+///|
+/// Performs per-block sweep-line operand legalization, intra-block local
+/// register promotion, and GC safepoint stack map construction.
+fn legalize_blocks(
+  intervals : Array[LiveInterval],
+  homes : Array[Allocation?],
+  is_remat_spilled : Array[Bool],
+  promoted_in_block : Array[Map[Int32, PReg]],
+) using (
+  prog : Program,
+  df : LivenessInfo,
+  env : MachineEnv,
+  regs : RegTable,
+  spills : SpillCounter,
+) -> LegalizedBlocks raise RegAllocError {
+  given sc : ScratchBank = {
+    int: env.scratch_int,
+    float: env.scratch_float,
+    vec: env.scratch_vec,
+  }
+  let nv = prog.num_vregs
+  let nb = prog.blocks.length()
+  let mut num_splits = 0
+  let stamp_use = Array::make(regs.num_slots, 0)
+  let stamp_def = Array::make(regs.num_slots, 0)
+  let stamp_clob = Array::make(regs.num_slots, 0)
+  let stamp_exp_clob = Array::make(regs.num_slots, 0)
+  let stamp_split = Array::make(regs.num_slots, 0)
+  let mut cur_stamp = 0
+
+  let block_inst_allocs : Array[Array[Array[Allocation]]] = Array(capacity=nb)
+  let block_edits : Array[Array[(EditPoint, Edit)]] = Array(capacity=nb)
+  let block_remats : Array[Array[(EditPoint, VReg, PReg)]] = Array(capacity=nb)
+  let saved_at_blk_inst : Array[Array[Map[PReg, SpillSlot]]] = Array(
+    capacity=nb,
+  )
+  let mut b_init = 0
+  while b_init < nb {
+    let ni = prog.blocks[b_init].insts.length()
+    let empty_allocs : Array[Array[Allocation]] = Array(capacity=ni)
+    let maps : Array[Map[PReg, SpillSlot]] = Array(capacity=ni)
+    let mut i_init = 0
+    while i_init < ni {
+      empty_allocs.push(
+        Array::make(
+          prog.blocks[b_init].insts[i_init].operands.length(),
+          Stack(SpillSlot::new(-1, Int)),
+        ),
+      )
+      maps.push(Map([]))
+      i_init += 1
+    }
+    block_inst_allocs.push(empty_allocs)
+    block_edits.push([])
+    block_remats.push([])
+    saved_at_blk_inst.push(maps)
+    b_init += 1
+  }
+
+  let temp_int_slots : Array[SpillSlot] = []
+  let temp_float_slots : Array[SpillSlot] = []
+  let temp_vec_slots : Array[SpillSlot] = []
+  let is_gc_vreg = Array::make(nv, false)
+  let mut gvi = 0
+  while gvi < prog.gc_vregs.length() {
+    let gv = prog.gc_vregs[gvi]
+    if gv.id >= 0 && gv.id < nv {
+      is_gc_vreg[gv.id] = true
+    }
+    gvi += 1
+  }
+  let safepoints : Array[SafepointMap] = []
+  let class_ord = fn(cls : RegClass) -> Int32 {
+    match cls {
+      Int => 0
+      Float => 1
+      Vector => 2
+    }
+  }
+
+  // Per-block instruction legalization using block-local sweep-line occupancy.
+  let mut rpi = 0
+  while rpi < df.rpo.length() {
+    let b = df.rpo[rpi]
+    rpi += 1
+    let blk = prog.blocks[b]
+    let ni = blk.insts.length()
+    if ni == 0 {
+      continue
+    }
+    let entry_pt = ProgPoint::use_pt(df.blk_start[b]).raw()
+    let exit_pt = ProgPoint::use_pt(df.blk_end[b]).raw()
+    let base_use = ProgPoint::use_pt(df.blk_start[b] + 1).raw()
+    let last_use = ProgPoint::use_pt(df.blk_start[b] + ni).raw()
+    let snaps = df.snap_by_block[b]
+    let edits = block_edits[b]
+    let remats = block_remats[b]
+    let blk_promoted = promoted_in_block[b]
+
+    let enter_at : Array[Array[(Int32, Int32)]] = Array(capacity=ni)
+    let leave_at : Array[Array[(Int32, Int32)]] = Array(capacity=ni)
+    let mut k_init = 0
+    while k_init < ni {
+      enter_at.push([])
+      leave_at.push([])
+      k_init += 1
+    }
+    let promo_keys = blk_promoted.keys().to_array()
+    let mut pki = 0
+    while pki < promo_keys.length() {
+      let pv = promo_keys[pki]
+      if blk_promoted.get(pv) is Some(lp) {
+        enter_at[0].push((regs.ensure_slot(lp), pv))
+      }
+      pki += 1
+    }
+    let mut v = 0
+    while v < nv {
+      let cur_v = v
+      v += 1
+      guard homes[cur_v] is Some(Reg(p)) else { continue }
+      let iv = intervals[cur_v]
+      let slot = regs.ensure_slot(p)
+      let mut ri = 0
+      while ri < iv.ranges.length() {
+        let (r0, r1) = iv.ranges[ri]
+        ri += 1
+        if r1 < entry_pt || r0 > exit_pt {
+          continue
+        }
+        let first_i = if r0 < base_use { 0 } else { (r0 - base_use) / 2 + 1 }
+        let last_i = if r1 <= base_use {
+          -1
+        } else if r1 > last_use { ni - 1 } else { (r1 - 1 - base_use) / 2 }
+        if first_i <= last_i && first_i < ni {
+          enter_at[first_i].push((slot, cur_v))
+          if last_i + 1 < ni {
+            leave_at[last_i + 1].push((slot, cur_v))
+          }
+        }
+        if r1 >= base_use && r1 <= last_use && r1 % 2 == 0 && r0 < r1 {
+          let si = (r1 - base_use) / 2
+          if si > last_i && snaps.get(si) is Some(sids) {
+            let mut in_snap = false
+            let mut ski = 0
+            while ski < sids.length() {
+              let live = prog.snapshots[sids[ski]].1.live
+              let mut lvi = 0
+              while lvi < live.length() {
+                if live[lvi].id == cur_v {
+                  in_snap = true
+                  break
+                }
+                lvi += 1
+              }
+              if in_snap {
+                break
+              }
+              ski += 1
+            }
+            if in_snap {
+              enter_at[si].push((slot, cur_v))
+              if si + 1 < ni {
+                leave_at[si + 1].push((slot, cur_v))
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Split Pass 2: Per-block local register promotion for spilled vregs.
+    let split_excluded = Array::make(nv, false)
+    let mut sv_i = 0
+    while sv_i < nv {
+      if is_remat_spilled[sv_i] || blk_promoted.contains(sv_i) {
+        split_excluded[sv_i] = true
+      }
+      sv_i += 1
+    }
+    let blk_splits = find_local_splits(
+      blk.insts,
+      0,
+      ni - 1,
+      homes,
+      split_excluded,
+      enter_at,
+      leave_at,
+    )
+    let splits_starting_at : Array[Array[LocalSplit]] = Array(capacity=ni)
+    let active_local_splits : Array[Array[LocalSplit]] = Array(capacity=ni)
+    let mut s_init = 0
+    while s_init < ni {
+      splits_starting_at.push([])
+      active_local_splits.push([])
+      s_init += 1
+    }
+    let mut spi = 0
+    while spi < blk_splits.length() {
+      let sp = blk_splits[spi]
+      let slot = regs.ensure_slot(sp.reg)
+      splits_starting_at[sp.first_i].push(sp)
+      if sp.first_i + 1 <= sp.last_i {
+        enter_at[sp.first_i + 1].push((slot, sp.vreg_id))
+        if sp.last_i + 1 < ni {
+          leave_at[sp.last_i + 1].push((slot, sp.vreg_id))
+        }
+        let mut ak = sp.first_i + 1
+        while ak <= sp.last_i {
+          active_local_splits[ak].push(sp)
+          ak += 1
+        }
+      }
+      regs.record_callee(sp.reg)
+      num_splits += 1
+      spi += 1
+    }
+    let eff_home = fn(vid : Int32, inst_idx : Int32) -> Allocation? {
+      if blk_promoted.get(vid) is Some(lp) {
+        return Some(Reg(lp))
+      }
+      let actives = active_local_splits[inst_idx]
+      let mut ai = 0
+      while ai < actives.length() {
+        let sp = actives[ai]
+        if sp.vreg_id == vid {
+          return Some(Reg(sp.reg))
+        }
+        ai += 1
+      }
+      homes[vid]
+    }
+
+    let occ_lists : Array[Array[Int32]] = Array(capacity=regs.num_slots)
+    let mut oi = 0
+    while oi < regs.num_slots {
+      occ_lists.push([])
+      oi += 1
+    }
+    let reg_live_occupant = fn(reg : PReg, exclude_vid : Int32) -> Int32 {
+      match regs.reg_slot.get(reg) {
+        None => -1
+        Some(slot) => {
+          let list = occ_lists[slot]
+          let mut k = 0
+          while k < list.length() {
+            if list[k] != exclude_vid {
+              return list[k]
+            }
+            k += 1
+          }
+          -1
+        }
+      }
+    }
+
+    let mut i = 0
+    while i < ni {
+      let leaves = leave_at[i]
+      let mut li = 0
+      while li < leaves.length() {
+        let (slot, vid) = leaves[li]
+        let list = occ_lists[slot]
+        let mut k = 0
+        while k < list.length() {
+          if list[k] == vid {
+            let _ = list.remove(k)
+            break
+          }
+          k += 1
+        }
+        li += 1
+      }
+      let enters = enter_at[i]
+      let mut ei = 0
+      while ei < enters.length() {
+        let (slot, vid) = enters[ei]
+        occ_lists[slot].push(vid)
+        ei += 1
+      }
+
+      cur_stamp += 1
+      let inst = blk.insts[i]
+      let ops = inst.operands
+      let allocs = block_inst_allocs[b][i]
+      let clobbered : Array[PReg] = []
+      let mut cj = 0
+      while cj < ops.length() {
+        if ops[cj] is Clobber(p) {
+          let slot = regs.ensure_slot(p)
+          stamp_exp_clob[slot] = cur_stamp
+          if stamp_clob[slot] != cur_stamp {
+            stamp_clob[slot] = cur_stamp
+            clobbered.push(p)
+          }
+          regs.record_callee(p)
+        }
+        cj += 1
+      }
+      if inst.is_call {
+        let mut ci = 0
+        while ci < env.caller_saved_int.length() {
+          let p = env.caller_saved_int[ci]
+          let slot = regs.ensure_slot(p)
+          if stamp_clob[slot] != cur_stamp {
+            stamp_clob[slot] = cur_stamp
+            clobbered.push(p)
+          }
+          ci += 1
+        }
+        let mut cf = 0
+        while cf < env.caller_saved_float.length() {
+          let p = env.caller_saved_float[cf]
+          let slot = regs.ensure_slot(p)
+          if stamp_clob[slot] != cur_stamp {
+            stamp_clob[slot] = cur_stamp
+            clobbered.push(p)
+          }
+          cf += 1
+        }
+        let mut cv = 0
+        while cv < env.caller_saved_vec.length() {
+          let p = env.caller_saved_vec[cv]
+          let slot = regs.ensure_slot(p)
+          if stamp_clob[slot] != cur_stamp {
+            stamp_clob[slot] = cur_stamp
+            clobbered.push(p)
+          }
+          cv += 1
+        }
+      }
+
+      let saved_before : Array[(Allocation, Allocation)] = []
+      let restore_after : Array[(Allocation, Allocation)] = []
+      let load_before : Array[(Allocation, Allocation)] = []
+      let store_after : Array[(Allocation, Allocation)] = []
+      let mut temp_int_used = 0
+      let mut temp_float_used = 0
+      let mut temp_vec_used = 0
+
+      let alloc_temp_slot = fn(cls : RegClass) -> SpillSlot {
+        match cls {
+          Int => {
+            if temp_int_used >= temp_int_slots.length() {
+              let idx = spills.int_slots
+              spills.int_slots += 1
+              temp_int_slots.push(SpillSlot::new(idx, Int))
+            }
+            let s = temp_int_slots[temp_int_used]
+            temp_int_used += 1
+            s
+          }
+          Float => {
+            if temp_float_used >= temp_float_slots.length() {
+              let idx = spills.float_slots
+              spills.float_slots += 1
+              temp_float_slots.push(SpillSlot::new(idx, Float))
+            }
+            let s = temp_float_slots[temp_float_used]
+            temp_float_used += 1
+            s
+          }
+          Vector => {
+            if temp_vec_used >= temp_vec_slots.length() {
+              let idx = spills.vec_slots
+              spills.vec_slots += 1
+              temp_vec_slots.push(SpillSlot::new(idx, Vector))
+            }
+            let s = temp_vec_slots[temp_vec_used]
+            temp_vec_used += 1
+            s
+          }
+        }
+      }
+
+      let save_if_occupied = fn(reg : PReg, exclude_vid : Int32) {
+        let occ = reg_live_occupant(reg, exclude_vid)
+        if occ >= 0 && !saved_at_blk_inst[b][i].contains(reg) {
+          let tmp_slot = alloc_temp_slot(reg.class)
+          let reg_loc = Reg(reg)
+          let slot = Stack(tmp_slot)
+          saved_before.push((reg_loc, slot))
+          restore_after.push((slot, reg_loc))
+          saved_at_blk_inst[b][i][reg] = tmp_slot
+          regs.record_callee(reg)
+        }
+      }
+
+      let pick_free_reg_opt = fn(
+        cls : RegClass,
+        forbid_use : Bool,
+        forbid_def : Bool,
+        forbid_clob : Bool,
+      ) -> PReg? {
+        let pool = regs.pool_for(cls)
+        let mut p1 = 0
+        while p1 < pool.length() {
+          let p = pool[p1]
+          p1 += 1
+          let slot = regs.ensure_slot(p)
+          if (forbid_def && stamp_split[slot] == cur_stamp) ||
+            (forbid_use && stamp_use[slot] == cur_stamp) ||
+            (forbid_def && stamp_def[slot] == cur_stamp) ||
+            (forbid_clob && stamp_clob[slot] == cur_stamp) {
+            continue
+          }
+          if reg_live_occupant(p, -1) < 0 {
+            regs.record_callee(p)
+            return Some(p)
+          }
+        }
+        let mut p2 = 0
+        while p2 < pool.length() {
+          let p = pool[p2]
+          p2 += 1
+          let slot = regs.ensure_slot(p)
+          if (forbid_def && stamp_split[slot] == cur_stamp) ||
+            (forbid_use && stamp_use[slot] == cur_stamp) ||
+            (forbid_def && stamp_def[slot] == cur_stamp) ||
+            (forbid_clob && stamp_clob[slot] == cur_stamp) {
+            continue
+          }
+          regs.record_callee(p)
+          return Some(p)
+        }
+        None
+      }
+      let oom_msg = @fmt.format!(
+        "no register available in block {} at inst {}",
+        b,
+        i,
+      )
+
+      // Reserve registers claimed by LocalSplits starting at instruction i.
+      let mut ssi = 0
+      while ssi < splits_starting_at[i].length() {
+        let sp = splits_starting_at[i][ssi]
+        stamp_split[regs.ensure_slot(sp.reg)] = cur_stamp
+        ssi += 1
+      }
+
+      // Pass A: Fixed Use operands.
+      let mut aj = 0
+      while aj < ops.length() {
+        if ops[aj] is Use(uv, FixedReg(p)) {
+          allocs[aj] = Reg(p)
+          stamp_use[regs.ensure_slot(p)] = cur_stamp
+          regs.record_callee(p)
+          if is_remat_spilled[uv.id] {
+            save_if_occupied(p, -1)
+            remats.push((Before(i), uv, p))
+          } else {
+            guard eff_home(uv.id, i) is Some(h) else {
+              raise InvalidProgram("missing home for use vreg")
+            }
+            if h != Reg(p) {
+              save_if_occupied(p, -1)
+              load_before.push((h, Reg(p)))
+            }
+          }
+        }
+        aj += 1
+      }
+      // Pass B0: Load entry registers for !starts_with_def LocalSplits starting at i.
+      let mut b0i = 0
+      while b0i < splits_starting_at[i].length() {
+        let sp = splits_starting_at[i][b0i]
+        b0i += 1
+        if !sp.starts_with_def {
+          guard homes[sp.vreg_id] is Some(h) else {
+            raise InvalidProgram("missing home for split vreg")
+          }
+          let slot = regs.ensure_slot(sp.reg)
+          if stamp_use[slot] != cur_stamp {
+            load_before.push((h, Reg(sp.reg)))
+            stamp_use[slot] = cur_stamp
+          }
+          let mut uj = 0
+          while uj < ops.length() {
+            if ops[uj] is Use(uv, AnyReg) && uv.id == sp.vreg_id {
+              allocs[uj] = Reg(sp.reg)
+            }
+            uj += 1
+          }
+        }
+      }
+      // Pass B: AnyReg and Any Use operands.
+      let mut bj = 0
+      while bj < ops.length() {
+        let j = bj
+        bj += 1
+        match ops[j] {
+          Use(uv, Any) =>
+            if is_remat_spilled[uv.id] {
+              guard pick_free_reg_opt(uv.class, true, false, false) is Some(
+                p
+              ) else {
+                raise OutOfRegisters(oom_msg)
+              }
+              save_if_occupied(p, -1)
+              remats.push((Before(i), uv, p))
+              allocs[j] = Reg(p)
+              stamp_use[regs.ensure_slot(p)] = cur_stamp
+            } else {
+              guard eff_home(uv.id, i) is Some(h) else {
+                raise InvalidProgram("missing home for use vreg")
+              }
+              match h {
+                Stack(_) => { allocs[j] = h }
+                Reg(hp) =>
+                  if stamp_use[regs.ensure_slot(hp)] != cur_stamp {
+                    allocs[j] = Reg(hp)
+                    stamp_use[regs.ensure_slot(hp)] = cur_stamp
+                  } else {
+                    let mut reused : PReg? = None
+                    let mut prev = 0
+                    while prev < j {
+                      if ops[prev] is Use(pv, _) &&
+                        pv == uv &&
+                        allocs[prev] is Reg(pp) {
+                        reused = Some(pp)
+                        break
+                      }
+                      prev += 1
+                    }
+                    match reused {
+                      Some(pp) => { allocs[j] = Reg(pp) }
+                      None =>
+                        match saved_at_blk_inst[b][i].get(hp) {
+                          Some(tmp_slot) => { allocs[j] = Stack(tmp_slot) }
+                          None => {
+                            guard pick_free_reg_opt(
+                              uv.class,
+                              true,
+                              false,
+                              false,
+                            ) is Some(p) else {
+                              raise OutOfRegisters(oom_msg)
+                            }
+                            save_if_occupied(p, -1)
+                            load_before.push((h, Reg(p)))
+                            allocs[j] = Reg(p)
+                            stamp_use[regs.ensure_slot(p)] = cur_stamp
+                          }
+                        }
+                    }
+                  }
+              }
+            }
+          Use(uv, AnyReg) => {
+            if allocs[j] is Reg(_) {
+              continue
+            }
+            let mut reused : PReg? = None
+            let mut prev = 0
+            while prev < j {
+              if ops[prev] is Use(pv, _) &&
+                pv == uv &&
+                allocs[prev] is Reg(pp) {
+                reused = Some(pp)
+                break
+              }
+              prev += 1
+            }
+            match reused {
+              Some(pp) => { allocs[j] = Reg(pp) }
+              None =>
+                if is_remat_spilled[uv.id] {
+                  guard pick_free_reg_opt(uv.class, true, false, false) is Some(
+                    p
+                  ) else {
+                    raise OutOfRegisters(oom_msg)
+                  }
+                  save_if_occupied(p, -1)
+                  remats.push((Before(i), uv, p))
+                  allocs[j] = Reg(p)
+                  stamp_use[regs.ensure_slot(p)] = cur_stamp
+                } else {
+                  guard eff_home(uv.id, i) is Some(h) else {
+                    raise InvalidProgram("missing home for use vreg")
+                  }
+                  match h {
+                    Reg(hp) =>
+                      if stamp_use[regs.ensure_slot(hp)] != cur_stamp {
+                        allocs[j] = Reg(hp)
+                        stamp_use[regs.ensure_slot(hp)] = cur_stamp
+                      } else {
+                        guard pick_free_reg_opt(
+                          uv.class,
+                          true,
+                          false,
+                          false,
+                        ) is Some(p) else {
+                          raise OutOfRegisters(oom_msg)
+                        }
+                        save_if_occupied(p, -1)
+                        load_before.push((h, Reg(p)))
+                        allocs[j] = Reg(p)
+                        stamp_use[regs.ensure_slot(p)] = cur_stamp
+                      }
+                    Stack(_) => {
+                      guard pick_free_reg_opt(
+                        uv.class,
+                        true,
+                        false,
+                        false,
+                      ) is Some(p) else {
+                        raise OutOfRegisters(oom_msg)
+                      }
+                      save_if_occupied(p, -1)
+                      load_before.push((h, Reg(p)))
+                      allocs[j] = Reg(p)
+                      stamp_use[regs.ensure_slot(p)] = cur_stamp
+                    }
+                  }
+                }
+            }
+          }
+          _ => ()
+        }
+      }
+      // Pass C: EarlyDef and Temp operands.
+      let mut pj_c = 0
+      while pj_c < ops.length() {
+        let j = pj_c
+        pj_c += 1
+        match ops[j] {
+          EarlyDef(ev, c) => {
+            let is_rs = is_remat_spilled[ev.id]
+            let h_opt = if is_rs { None } else { eff_home(ev.id, i) }
+            if !is_rs && h_opt is None {
+              raise InvalidProgram("missing home for earlydef")
+            }
+            let target = match c {
+              FixedReg(p) => {
+                regs.record_callee(p)
+                p
+              }
+              AnyReg =>
+                match h_opt {
+                  Some(Reg(hp)) =>
+                    if stamp_use[regs.ensure_slot(hp)] != cur_stamp &&
+                      stamp_def[regs.ensure_slot(hp)] != cur_stamp &&
+                      stamp_split[regs.ensure_slot(hp)] != cur_stamp &&
+                      (!inst.is_call ||
+                        stamp_clob[regs.ensure_slot(hp)] != cur_stamp) {
+                      hp
+                    } else {
+                      match pick_free_reg_opt(
+                        ev.class,
+                        true,
+                        true,
+                        inst.is_call,
+                      ) {
+                        Some(p) => p
+                        None => raise OutOfRegisters(oom_msg)
+                      }
+                    }
+                  _ =>
+                    match pick_free_reg_opt(
+                      ev.class,
+                      true,
+                      true,
+                      inst.is_call,
+                    ) {
+                      Some(p) => p
+                      None => raise OutOfRegisters(oom_msg)
+                    }
+                }
+              Any => raise InvalidProgram("EarlyDef cannot use Constraint::Any")
+              ReuseInput(_) =>
+                raise InvalidProgram("EarlyDef cannot use ReuseInput")
+            }
+            allocs[j] = Reg(target)
+            let slot = regs.ensure_slot(target)
+            stamp_use[slot] = cur_stamp
+            stamp_def[slot] = cur_stamp
+            if h_opt is Some(h) && h != Reg(target) {
+              save_if_occupied(target, ev.id)
+              store_after.push((Reg(target), h))
+            } else if is_rs {
+              save_if_occupied(target, ev.id)
+            }
+          }
+          Temp(cls) => {
+            guard pick_free_reg_opt(cls, true, true, false) is Some(p) else {
+              raise OutOfRegisters(oom_msg)
+            }
+            save_if_occupied(p, -1)
+            allocs[j] = Reg(p)
+            let slot = regs.ensure_slot(p)
+            stamp_use[slot] = cur_stamp
+            stamp_def[slot] = cur_stamp
+          }
+          _ => ()
+        }
+      }
+      // Pass D: Normal Def operands.
+      let mut dj = 0
+      while dj < ops.length() {
+        let j = dj
+        dj += 1
+        if ops[j] is Def(dv, c) {
+          let is_rs = is_remat_spilled[dv.id]
+          let mut def_split_reg : PReg? = None
+          if !is_rs && c is AnyReg {
+            let mut spk = 0
+            while spk < splits_starting_at[i].length() {
+              let sp = splits_starting_at[i][spk]
+              if sp.starts_with_def && sp.vreg_id == dv.id {
+                def_split_reg = Some(sp.reg)
+                break
+              }
+              spk += 1
+            }
+          }
+          let h_opt = if is_rs { None } else { eff_home(dv.id, i) }
+          if !is_rs && h_opt is None {
+            raise InvalidProgram("missing home for def")
+          }
+          if !is_rs && c is Any && h_opt is Some(Stack(sl)) {
+            allocs[j] = Stack(sl)
+            continue
+          }
+          let target = match def_split_reg {
+            Some(sr) => sr
+            None =>
+              match c {
+                FixedReg(p) => {
+                  regs.record_callee(p)
+                  p
+                }
+                ReuseInput(k) => {
+                  guard allocs[k] is Reg(kp) else {
+                    raise InvalidProgram("ReuseInput target is not a register")
+                  }
+                  kp
+                }
+                AnyReg => {
+                  let hp_ok = match h_opt {
+                    Some(Reg(hp)) =>
+                      if stamp_def[regs.ensure_slot(hp)] != cur_stamp &&
+                        stamp_split[regs.ensure_slot(hp)] != cur_stamp &&
+                        stamp_clob[regs.ensure_slot(hp)] != cur_stamp {
+                        Some(hp)
+                      } else {
+                        None
+                      }
+                    _ => None
+                  }
+                  match hp_ok {
+                    Some(hp) => hp
+                    None => {
+                      let try_pick = fn(forbid_clob : Bool) -> PReg? {
+                        let pool = regs.pool_for(dv.class)
+                        let mut p1 = 0
+                        while p1 < pool.length() {
+                          let p = pool[p1]
+                          p1 += 1
+                          let slot = regs.ensure_slot(p)
+                          if stamp_def[slot] == cur_stamp ||
+                            stamp_split[slot] == cur_stamp {
+                            continue
+                          }
+                          if forbid_clob && stamp_clob[slot] == cur_stamp {
+                            continue
+                          }
+                          if !forbid_clob && stamp_exp_clob[slot] == cur_stamp {
+                            continue
+                          }
+                          if reg_live_occupant(p, -1) < 0 {
+                            regs.record_callee(p)
+                            return Some(p)
+                          }
+                        }
+                        let mut p2 = 0
+                        while p2 < pool.length() {
+                          let p = pool[p2]
+                          p2 += 1
+                          let slot = regs.ensure_slot(p)
+                          if stamp_def[slot] == cur_stamp ||
+                            stamp_split[slot] == cur_stamp {
+                            continue
+                          }
+                          if forbid_clob && stamp_clob[slot] == cur_stamp {
+                            continue
+                          }
+                          if !forbid_clob && stamp_exp_clob[slot] == cur_stamp {
+                            continue
+                          }
+                          regs.record_callee(p)
+                          return Some(p)
+                        }
+                        None
+                      }
+                      match try_pick(true) {
+                        Some(p) => p
+                        None =>
+                          if inst.is_call {
+                            match try_pick(false) {
+                              Some(p) => p
+                              None =>
+                                raise OutOfRegisters(
+                                  @fmt.format!(
+                                    "no register available in block {} at inst {}",
+                                    b,
+                                    i,
+                                  ),
+                                )
+                            }
+                          } else {
+                            raise OutOfRegisters(
+                              @fmt.format!(
+                                "no register available in block {} at inst {}",
+                                b,
+                                i,
+                              ),
+                            )
+                          }
+                      }
+                    }
+                  }
+                }
+                Any => {
+                  let hp_ok = match h_opt {
+                    Some(Reg(hp)) =>
+                      if stamp_def[regs.ensure_slot(hp)] != cur_stamp &&
+                        stamp_split[regs.ensure_slot(hp)] != cur_stamp &&
+                        stamp_clob[regs.ensure_slot(hp)] != cur_stamp {
+                        Some(hp)
+                      } else {
+                        None
+                      }
+                    _ => None
+                  }
+                  match hp_ok {
+                    Some(hp) => hp
+                    None =>
+                      match pick_free_reg_opt(
+                        dv.class,
+                        false,
+                        true,
+                        !inst.is_call,
+                      ) {
+                        Some(p) => p
+                        None => raise OutOfRegisters(oom_msg)
+                      }
+                  }
+                }
+              }
+          }
+          allocs[j] = Reg(target)
+          stamp_def[regs.ensure_slot(target)] = cur_stamp
+          if h_opt is Some(h) && h != Reg(target) {
+            save_if_occupied(target, dv.id)
+            store_after.push((Reg(target), h))
+          } else if is_rs || c is ReuseInput(_) {
+            save_if_occupied(target, dv.id)
+          }
+        }
+      }
+      // Pass E: Save live occupants in Clobber and call caller-saved regs.
+      let mut cli = 0
+      while cli < clobbered.length() {
+        let p = clobbered[cli]
+        if stamp_def[regs.ensure_slot(p)] != cur_stamp {
+          save_if_occupied(p, -1)
+        }
+        cli += 1
+      }
+      let mut ej = 0
+      while ej < ops.length() {
+        if ops[ej] is Clobber(p) {
+          allocs[ej] = Reg(p)
+        }
+        ej += 1
+      }
+
+      // Emit Before(i) and After(i) edits.
+      let sb_edits = resolve_parallel_moves_with_tmp(
+        saved_before,
+        alloc_temp_slot,
+      )
+      let mut sbi = 0
+      while sbi < sb_edits.length() {
+        edits.push((Before(i), sb_edits[sbi]))
+        sbi += 1
+      }
+      let lb_edits = resolve_parallel_moves_with_tmp(
+        load_before,
+        alloc_temp_slot,
+      )
+      let mut lbi = 0
+      while lbi < lb_edits.length() {
+        edits.push((Before(i), lb_edits[lbi]))
+        lbi += 1
+      }
+      let sa_edits = resolve_parallel_moves_with_tmp(
+        store_after,
+        alloc_temp_slot,
+      )
+      let mut sai = 0
+      while sai < sa_edits.length() {
+        edits.push((After(i), sa_edits[sai]))
+        sai += 1
+      }
+      let filtered_restore : Array[(Allocation, Allocation)] = []
+      let mut ri = 0
+      while ri < restore_after.length() {
+        let r = restore_after[ri]
+        let mut overwritten_by_def_home = false
+        let mut oj = 0
+        while oj < ops.length() {
+          match ops[oj] {
+            Def(dv, _) =>
+              if homes[dv.id] == Some(r.1) {
+                overwritten_by_def_home = true
+                break
+              }
+            EarlyDef(dv, _) =>
+              if homes[dv.id] == Some(r.1) {
+                overwritten_by_def_home = true
+                break
+              }
+            _ => ()
+          }
+          oj += 1
+        }
+        if !overwritten_by_def_home {
+          filtered_restore.push(r)
+        }
+        ri += 1
+      }
+      let fr_edits = resolve_parallel_moves_with_tmp(
+        filtered_restore,
+        alloc_temp_slot,
+      )
+      let mut fri = 0
+      while fri < fr_edits.length() {
+        edits.push((After(i), fr_edits[fri]))
+        fri += 1
+      }
+      i += 1
+    }
+    block_edits[b] = peephole_edits(
+      blk.insts,
+      block_inst_allocs[b],
+      edits,
+      remats,
+    )
+    // Emit concrete GC safepoint stack maps for this block.
+    let mut any_sp = false
+    let mut spi_chk = 0
+    while spi_chk < blk.insts.length() {
+      if blk.insts[spi_chk].is_safepoint {
+        any_sp = true
+        break
+      }
+      spi_chk += 1
+    }
+    if any_sp {
+      let live_across_at : Array[Array[Int32]] = Array(capacity=ni)
+      let mut k = 0
+      while k < ni {
+        live_across_at.push([])
+        k += 1
+      }
+      let bs = BitSet::new(nv)
+      bs.copy_from(df.live_out[b])
+      let mut bi_rev = ni - 1
+      while bi_rev >= 0 {
+        let inst = blk.insts[bi_rev]
+        let mut dj = 0
+        while dj < inst.operands.length() {
+          match inst.operands[dj] {
+            Def(dv, _) => bs.remove(dv.id)
+            EarlyDef(dv, _) => bs.remove(dv.id)
+            _ => ()
+          }
+          dj += 1
+        }
+        if inst.is_safepoint {
+          let lst = bs.to_list(nv)
+          let mut lki = 0
+          while lki < lst.length() {
+            let vid = lst[lki]
+            if is_gc_vreg[vid] {
+              live_across_at[bi_rev].push(vid)
+            }
+            lki += 1
+          }
+        }
+        let mut uj = 0
+        while uj < inst.operands.length() {
+          if inst.operands[uj] is Use(uv, _) {
+            let _ = bs.set(uv.id)
+          }
+          uj += 1
+        }
+        bi_rev -= 1
+      }
+      let mut si = 0
+      while si < ni {
+        if blk.insts[si].is_safepoint {
+          let live_regs : Array[PReg] = []
+          let live_slots : Array[SpillSlot] = []
+          let saved_map = saved_at_blk_inst[b][si]
+          let vids = live_across_at[si]
+          let mut vi = 0
+          while vi < vids.length() {
+            let vid = vids[vi]
+            guard eff_home(vid, si) is Some(eh) else {
+              raise InvalidProgram("missing home for safepoint GC vreg")
+            }
+            match eh {
+              Reg(p) =>
+                match saved_map.get(p) {
+                  Some(tmp) =>
+                    if !live_slots.contains(tmp) {
+                      live_slots.push(tmp)
+                    }
+                  None => if !live_regs.contains(p) { live_regs.push(p) }
+                }
+              Stack(sl) => if !live_slots.contains(sl) { live_slots.push(sl) }
+            }
+            if homes[vid] is Some(Stack(orig_sl)) &&
+              !live_slots.contains(orig_sl) {
+              live_slots.push(orig_sl)
+            }
+            vi += 1
+          }
+          live_regs.sort_by(
+            fn(a, b) {
+              let ca = class_ord(a.class)
+              let cb = class_ord(b.class)
+              if ca != cb { ca.compare(cb) } else { a.index.compare(b.index) }
+            },
+          )
+          live_slots.sort_by(
+            fn(a, b) {
+              let ca = class_ord(a.class)
+              let cb = class_ord(b.class)
+              if ca != cb { ca.compare(cb) } else { a.index.compare(b.index) }
+            },
+          )
+          safepoints.push(
+            { block: BlockId::new(b), inst_idx: si, live_regs, live_slots, },
+          )
+        }
+        si += 1
+      }
+    }
+  }
+  {
+    block_inst_allocs,
+    block_edits,
+    block_remats,
+    saved_at_blk_inst,
+    safepoints,
+    num_splits,
+  }
+}

@@ -1,0 +1,11 @@
+import {
+  "graft-contrib/regalloc",
+}
+
+import {
+  "graft-contrib/regalloc",
+} for "test"
+
+pkgtype(kind: "library")
+
+supported_targets = "all"

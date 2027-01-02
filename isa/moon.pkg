@@ -1,0 +1,16 @@
+import {
+  "graft-contrib/regalloc",
+}
+
+import {
+  "graft-contrib/regalloc",
+  "graft-contrib/regalloc/isa/abi",
+} for "test"
+
+import {
+  "graft-contrib/regalloc/isa/abi",
+} for "wbtest"
+
+pkgtype(kind: "library")
+
+supported_targets = "all"

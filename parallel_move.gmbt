@@ -1,0 +1,285 @@
+///|
+priv struct ScratchBank {
+  int : PReg
+  float : PReg
+  vec : PReg
+}
+
+///|
+fn scratch_of(cls : RegClass) using (sc : ScratchBank) -> Allocation {
+  match cls {
+    Int => Reg(sc.int)
+    Float => Reg(sc.float)
+    Vector => Reg(sc.vec)
+  }
+}
+
+///|
+fn is_bank_scratch(loc : Allocation) using (sc : ScratchBank) -> Bool {
+  loc == Reg(sc.int) || loc == Reg(sc.float) || loc == Reg(sc.vec)
+}
+
+///|
+/// Internal parallel-move resolver that can lazily allocate dedicated stack
+/// temporary slots when unparking a busy scratch register or breaking a pure
+/// `Stack -> Stack` cycle so that the single per-class scratch register is
+/// never clobbered while holding a parked value.
+fn resolve_parallel_moves_with_tmp(
+  moves : Array[(Allocation, Allocation)],
+  alloc_tmp : (RegClass) -> SpillSlot,
+) using (sc : ScratchBank) -> Array[Edit] {
+  let pending : Array[#(
+    src : Allocation,
+    dst : Allocation,
+    class : RegClass,
+  )] = []
+  let mut mi = 0
+  while mi < moves.length() {
+    let (src, dst) = moves[mi]
+    mi += 1
+    if src == dst {
+      continue
+    }
+    let mut dup = false
+    let mut pj = 0
+    while pj < pending.length() {
+      if pending[pj].src == src && pending[pj].dst == dst {
+        dup = true
+        break
+      }
+      pj += 1
+    }
+    if !dup {
+      pending.push(#(src~, dst~, class = src.class()))
+    }
+  }
+  let out : Array[Edit] = []
+  let scratch_busy = fn(cls : RegClass) -> Bool {
+    let s = scratch_of(cls)
+    let mut j = 0
+    while j < pending.length() {
+      if pending[j].src == s {
+        return true
+      }
+      j += 1
+    }
+    false
+  }
+  let rewrite_src = fn(old_src : Allocation, new_src : Allocation) {
+    let mut j = 0
+    while j < pending.length() {
+      if pending[j].src == old_src {
+        pending[j] = #(..pending[j], src = new_src)
+      }
+      j += 1
+    }
+  }
+  let unpark_scratch = fn(cls : RegClass) -> Bool {
+    if scratch_busy(cls) {
+      let s = scratch_of(cls)
+      let tmp = Stack(alloc_tmp(cls))
+      out.push(Move(s, tmp))
+      rewrite_src(s, tmp)
+      true
+    } else {
+      false
+    }
+  }
+  while !pending.is_empty() {
+    // Emit any move whose destination is not read as a source by another pending move.
+    let mut progress = false
+    let mut idx = 0
+    while idx < pending.length() {
+      let #(src~, dst~, class = cls) = pending[idx]
+      let mut dst_is_read = false
+      let mut j = 0
+      while j < pending.length() {
+        if j != idx && pending[j].src == dst {
+          dst_is_read = true
+          break
+        }
+        j += 1
+      }
+      let needs_scratch = src is Stack(_) && dst is Stack(_)
+      if !dst_is_read && (!needs_scratch || !scratch_busy(cls)) {
+        let _ = pending.remove(idx)
+        match (src, dst) {
+          (Stack(_), Stack(_)) => {
+            let s = scratch_of(cls)
+            out.push(Move(src, s))
+            out.push(Move(s, dst))
+          }
+          _ => out.push(Move(src, dst))
+        }
+        progress = true
+        break
+      }
+      idx += 1
+    }
+    if progress {
+      continue
+    }
+    // 2a. Unpark a busy scratch register FIRST.
+    if unpark_scratch(Int) || unpark_scratch(Float) || unpark_scratch(Vector) {
+      continue
+    }
+    // 2b. Break a cycle with a Reg source.
+    let mut pick = -1
+    let mut j = 0
+    while j < pending.length() {
+      if pending[j].src is Reg(_) {
+        pick = j
+        break
+      }
+      j += 1
+    }
+    if pick >= 0 {
+      let entry = pending[pick]
+      let s = scratch_of(entry.class)
+      out.push(Move(entry.src, s))
+      rewrite_src(entry.src, s)
+      continue
+    }
+    // 2c. Pure Stack->Stack cycle.
+    let entry = pending[0]
+    let s = scratch_of(entry.class)
+    let tmp = Stack(alloc_tmp(entry.class))
+    out.push(Move(entry.src, s))
+    out.push(Move(s, tmp))
+    rewrite_src(entry.src, tmp)
+  }
+  out
+}
+
+///|
+/// Resolves a simultaneous set of `(src, dst)` parallel moves into a sequential
+/// list of single-step `Edit::Move` operations without clobbering any unread
+/// source, breaking permutation cycles and stack-to-stack transfers with the
+/// class-matching scratch register (`scratch_int` / `scratch_float` / `scratch_vec`).
+pub fn resolve_parallel_moves(
+  moves : Array[(Allocation, Allocation)],
+  scratch_int : PReg,
+  scratch_float : PReg,
+  scratch_vec~ : PReg = PReg::vec(31),
+) -> Array[Edit] {
+  given sc : ScratchBank = {
+    int: scratch_int,
+    float: scratch_float,
+    vec: scratch_vec,
+  }
+  let mut next_i = 0
+  let mut next_f = 0
+  let mut next_v = 0
+  let mut i = 0
+  while i < moves.length() {
+    let (s, d) = moves[i]
+    match s {
+      Stack(sl) =>
+        match sl.class {
+          Int => if sl.index >= next_i { next_i = sl.index + 1 }
+          Float => if sl.index >= next_f { next_f = sl.index + 1 }
+          Vector => if sl.index >= next_v { next_v = sl.index + 1 }
+        }
+      Reg(_) => ()
+    }
+    match d {
+      Stack(sl) =>
+        match sl.class {
+          Int => if sl.index >= next_i { next_i = sl.index + 1 }
+          Float => if sl.index >= next_f { next_f = sl.index + 1 }
+          Vector => if sl.index >= next_v { next_v = sl.index + 1 }
+        }
+      Reg(_) => ()
+    }
+    i += 1
+  }
+  let mut cur_i = next_i
+  let mut cur_f = next_f
+  let mut cur_v = next_v
+  resolve_parallel_moves_with_tmp(
+    moves,
+    fn(cls) {
+      match cls {
+        Int => {
+          let s = SpillSlot::new(cur_i, Int)
+          cur_i += 1
+          s
+        }
+        Float => {
+          let s = SpillSlot::new(cur_f, Float)
+          cur_f += 1
+          s
+        }
+        Vector => {
+          let s = SpillSlot::new(cur_v, Vector)
+          cur_v += 1
+          s
+        }
+      }
+    },
+  )
+}
+
+///|
+/// Validates `moves` (matching register classes, no conflicting duplicate
+/// destinations, no scratch registers used as inputs/outputs, non-negative spill
+/// slot indices) before resolving them into sequential single-step edits.
+pub fn resolve_parallel_moves_checked(
+  moves : Array[(Allocation, Allocation)],
+  scratch_int : PReg,
+  scratch_float : PReg,
+  scratch_vec~ : PReg = PReg::vec(31),
+) -> Array[Edit] raise RegAllocError {
+  if !(scratch_int.class is Int) {
+    raise InvalidProgram("scratch_int must have Int class")
+  }
+  if !(scratch_float.class is Float) {
+    raise InvalidProgram("scratch_float must have Float class")
+  }
+  if !(scratch_vec.class is Vector) {
+    raise InvalidProgram("scratch_vec must have Vector class")
+  }
+  given sc : ScratchBank = {
+    int: scratch_int,
+    float: scratch_float,
+    vec: scratch_vec,
+  }
+  let dst_src : Map[Allocation, Allocation] = Map([])
+  let mut i = 0
+  while i < moves.length() {
+    let (src, dst) = moves[i]
+    if src.class() != dst.class() {
+      raise InvalidProgram("cross-class parallel move")
+    }
+    if is_bank_scratch(src) || is_bank_scratch(dst) {
+      raise InvalidProgram("parallel move references scratch register")
+    }
+    match src {
+      Stack(sl) =>
+        if sl.index < 0 {
+          raise InvalidProgram("negative source spill slot index")
+        }
+      Reg(_) => ()
+    }
+    match dst {
+      Stack(sl) =>
+        if sl.index < 0 {
+          raise InvalidProgram("negative destination spill slot index")
+        }
+      Reg(_) => ()
+    }
+    match dst_src.get(dst) {
+      Some(prev) => {
+        if prev != src {
+          raise InvalidProgram(
+            "conflicting duplicate destination in parallel move",
+          )
+        }
+        dst_src[dst] = src
+      }
+      None => { dst_src[dst] = src }
+    }
+    i += 1
+  }
+  resolve_parallel_moves(moves, scratch_int, scratch_float, scratch_vec~)
+}

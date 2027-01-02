@@ -1,0 +1,564 @@
+///|
+priv struct LocalSplit {
+  vreg_id : Int32
+  first_i : Int32
+  last_i : Int32
+  reg : PReg
+  starts_with_def : Bool
+}
+
+///|
+priv struct SplitCandidate {
+  vreg_id : Int32
+  cls : RegClass
+  first_i : Int32
+  last_i : Int32
+  access_count : Int32
+  starts_with_def : Bool
+}
+
+///|
+/// Selects intra-segment local register promotions for spilled vregs with at least
+/// two accesses inside `[seg_start, seg_end]`, avoiding all live occupants,
+/// fixed-register constraints, clobbers, and (across calls) caller-saved banks.
+fn find_local_splits(
+  insts : Array[Inst],
+  seg_start : Int32,
+  seg_end : Int32,
+  homes : Array[Allocation?],
+  is_excluded : Array[Bool],
+  base_enter_at : Array[Array[(Int32, Int32)]],
+  base_leave_at : Array[Array[(Int32, Int32)]],
+) using (env : MachineEnv, regs : RegTable) -> Array[LocalSplit] {
+  let num_reg_slots = regs.num_slots
+  let seg_len = seg_end - seg_start + 1
+  if seg_len < 2 || num_reg_slots <= 0 {
+    return []
+  }
+
+  // Track exact base live-across occupancy entering seg_start.
+  let cur_occ = Array::make(num_reg_slots, 0)
+  let mut k = 0
+  while k < seg_start {
+    let leaves = base_leave_at[k]
+    let mut li = 0
+    while li < leaves.length() {
+      cur_occ[leaves[li].0] -= 1
+      li += 1
+    }
+    let enters = base_enter_at[k]
+    let mut ei = 0
+    while ei < enters.length() {
+      cur_occ[enters[ei].0] += 1
+      ei += 1
+    }
+    k += 1
+  }
+
+  // busy[slot * seg_len + local_i] is true when slot cannot hold a local split at seg_start + local_i.
+  let busy = Array::make(num_reg_slots * seg_len, false)
+  let has_call = Array::make(seg_len, false)
+
+  let mut local_i = 0
+  while local_i < seg_len {
+    let i = seg_start + local_i
+    let leaves = base_leave_at[i]
+    let mut li = 0
+    while li < leaves.length() {
+      cur_occ[leaves[li].0] -= 1
+      li += 1
+    }
+    let enters = base_enter_at[i]
+    let mut ei = 0
+    while ei < enters.length() {
+      cur_occ[enters[ei].0] += 1
+      ei += 1
+    }
+    let mut s = 0
+    while s < num_reg_slots {
+      if cur_occ[s] > 0 {
+        busy[s * seg_len + local_i] = true
+      }
+      s += 1
+    }
+    let inst = insts[i]
+    if inst.is_call {
+      has_call[local_i] = true
+    }
+    let mut oj = 0
+    while oj < inst.operands.length() {
+      let op = inst.operands[oj]
+      match op {
+        Use(_, FixedReg(p)) =>
+          if regs.reg_slot.get(p) is Some(slot) {
+            busy[slot * seg_len + local_i] = true
+          }
+        Def(_, FixedReg(p)) =>
+          if regs.reg_slot.get(p) is Some(slot) {
+            busy[slot * seg_len + local_i] = true
+          }
+        EarlyDef(_, FixedReg(p)) =>
+          if regs.reg_slot.get(p) is Some(slot) {
+            busy[slot * seg_len + local_i] = true
+          }
+        Clobber(p) =>
+          if regs.reg_slot.get(p) is Some(slot) {
+            busy[slot * seg_len + local_i] = true
+          }
+        _ => ()
+      }
+      match op {
+        Def(v, _) =>
+          if homes[v.id] is Some(Reg(p)) && regs.reg_slot.get(p) is Some(slot) {
+            busy[slot * seg_len + local_i] = true
+          }
+        EarlyDef(v, _) =>
+          if homes[v.id] is Some(Reg(p)) && regs.reg_slot.get(p) is Some(slot) {
+            busy[slot * seg_len + local_i] = true
+          }
+        _ => ()
+      }
+      oj += 1
+    }
+    local_i += 1
+  }
+
+  // Collect per-vreg access spans for eligible spilled vregs.
+  let nv = homes.length()
+  let first_seen = Array::make(nv, -1)
+  let last_seen = Array::make(nv, -1)
+  let access_count = Array::make(nv, 0)
+  let touched : Array[Int32] = []
+  let redef_in_seg = Array::make(nv, false)
+
+  let mut si = seg_start
+  while si <= seg_end {
+    let inst = insts[si]
+    let mut oj = 0
+    while oj < inst.operands.length() {
+      let op = inst.operands[oj]
+      oj += 1
+      let vid = match op {
+        Use(v, _) => v.id
+        Def(v, _) => v.id
+        EarlyDef(v, _) => v.id
+        Temp(_) => -1
+        Clobber(_) => -1
+      }
+      if vid < 0 || is_excluded[vid] {
+        continue
+      }
+      guard homes[vid] is Some(Stack(_)) else { continue }
+      if first_seen[vid] < 0 {
+        first_seen[vid] = si
+        touched.push(vid)
+      } else if op is Def(_, _) || op is EarlyDef(_, _) {
+        redef_in_seg[vid] = true
+      }
+      last_seen[vid] = si
+      access_count[vid] += 1
+    }
+    si += 1
+  }
+
+  let cands : Array[SplitCandidate] = []
+  let mut ti = 0
+  while ti < touched.length() {
+    let vid = touched[ti]
+    ti += 1
+    if redef_in_seg[vid] || access_count[vid] < 2 {
+      continue
+    }
+    let fi = first_seen[vid]
+    let li = last_seen[vid]
+    if fi >= li {
+      continue
+    }
+    let cls = match homes[vid] {
+      Some(Stack(sl)) => sl.class
+      _ => continue
+    }
+    let inst = insts[fi]
+    let ops = inst.operands
+    let mut def_any = false
+    let mut use_any = false
+    let mut bad_def = false
+    let mut bad_use = false
+    let mut any_use = false
+    let mut any_def = false
+    let mut j = 0
+    while j < ops.length() {
+      match ops[j] {
+        Def(v, c) =>
+          if v.id == vid {
+            any_def = true
+            if c is AnyReg { def_any = true } else { bad_def = true }
+          }
+        EarlyDef(v, _) =>
+          if v.id == vid {
+            any_def = true
+            bad_def = true
+          }
+        Use(v, c) =>
+          if v.id == vid {
+            any_use = true
+            if c is AnyReg { use_any = true } else { bad_use = true }
+          }
+        _ => ()
+      }
+      j += 1
+    }
+    let mut reused_at_fi = false
+    if any_use {
+      let mut rj = 0
+      while rj < ops.length() {
+        if ops[rj] is Def(_, ReuseInput(rk)) &&
+          rk >= 0 &&
+          rk < ops.length() &&
+          ops[rk] is Use(uv, _) &&
+          uv.id == vid {
+          reused_at_fi = true
+          break
+        }
+        rj += 1
+      }
+    }
+    if def_any && !bad_def && !any_use {
+      cands.push(
+        {
+          vreg_id: vid,
+          cls,
+          first_i: fi,
+          last_i: li,
+          access_count: access_count[vid],
+          starts_with_def: true,
+        },
+      )
+    } else if use_any && !bad_use && !any_def && !reused_at_fi {
+      cands.push(
+        {
+          vreg_id: vid,
+          cls,
+          first_i: fi,
+          last_i: li,
+          access_count: access_count[vid],
+          starts_with_def: false,
+        },
+      )
+    }
+  }
+
+  if cands.is_empty() {
+    return []
+  }
+  cands.sort_by(
+    fn(a, b) {
+      if a.access_count != b.access_count {
+        b.access_count.compare(a.access_count)
+      } else {
+        let span_a = a.last_i - a.first_i
+        let span_b = b.last_i - b.first_i
+        if span_a != span_b {
+          span_a.compare(span_b)
+        } else {
+          a.vreg_id.compare(b.vreg_id)
+        }
+      }
+    },
+  )
+
+  let out : Array[LocalSplit] = []
+  let mut ci = 0
+  while ci < cands.length() {
+    let c = cands[ci]
+    ci += 1
+    let l0 = c.first_i - seg_start
+    let l1 = c.last_i - seg_start
+    let mut crosses_call = false
+    let mut ck = l0
+    while ck <= l1 {
+      if has_call[ck] {
+        crosses_call = true
+        break
+      }
+      ck += 1
+    }
+    let pool = regs.pool_for(c.cls)
+    let mut chosen : PReg? = None
+    let mut pi = 0
+    while pi < pool.length() {
+      let p = pool[pi]
+      pi += 1
+      if crosses_call && is_caller_saved(p) {
+        continue
+      }
+      guard regs.reg_slot.get(p) is Some(s) else { continue }
+      let base = s * seg_len
+      let mut free = true
+      let mut fk = l0
+      while fk <= l1 {
+        if busy[base + fk] {
+          free = false
+          break
+        }
+        fk += 1
+      }
+      if free {
+        chosen = Some(p)
+        break
+      }
+    }
+    if chosen is Some(p) {
+      guard regs.reg_slot.get(p) is Some(s) else { continue }
+      let base = s * seg_len
+      let mut mk = l0
+      while mk <= l1 {
+        busy[base + mk] = true
+        mk += 1
+      }
+      out.push(
+        {
+          vreg_id: c.vreg_id,
+          first_i: c.first_i,
+          last_i: c.last_i,
+          reg: p,
+          starts_with_def: c.starts_with_def,
+        },
+      )
+    }
+  }
+  out
+}
+
+///|
+/// Promotes loop-invariant spilled vregs into registers free across each natural
+/// loop (innermost loops first), recording preheader edge loads.
+fn promote_loop_invariants(
+  intervals : Array[LiveInterval],
+  homes : Array[Allocation?],
+  promoted_in_block : Array[Map[Int32, PReg]],
+  extra_edge_pairs : Array[Array[Array[(Allocation, Allocation)]]],
+) using (
+  prog : Program,
+  df : LivenessInfo,
+  env : MachineEnv,
+  regs : RegTable,
+) -> Int32 {
+  let nv = prog.num_vregs
+  let nb = prog.blocks.length()
+  let mut num_splits = 0
+  if !df.natural_loops.is_empty() {
+    let sorted_loops : Array[(Int32, Int32, Array[Bool])] = []
+    let mut lpi = 0
+    while lpi < df.natural_loops.length() {
+      let lp_pair = df.natural_loops[lpi]
+      let mut sz = 0
+      let mut b = 0
+      while b < nb {
+        if lp_pair.1 [b] {
+          sz += 1
+        }
+        b += 1
+      }
+      sorted_loops.push((sz, lp_pair.0, lp_pair.1))
+      lpi += 1
+    }
+    sorted_loops.sort_by(fn(a, b) { a.0.compare(b.0) })
+    let mut sli = 0
+    while sli < sorted_loops.length() {
+      let entry = sorted_loops[sli]
+      sli += 1
+      let header = entry.1
+      let in_loop = entry.2
+      if header == prog.entry.id {
+        continue
+      }
+      let preheader_edges : Array[(Int32, Int32)] = []
+      let mut irreducible = false
+      let mut ri = 0
+      while ri < df.rpo.length() {
+        let b = df.rpo[ri]
+        ri += 1
+        if in_loop[b] {
+          continue
+        }
+        let succs = prog.blocks[b].succs
+        let mut s = 0
+        while s < succs.length() {
+          let tgt = succs[s].block.id
+          if tgt == header {
+            preheader_edges.push((b, s))
+          } else if in_loop[tgt] {
+            irreducible = true
+            break
+          }
+          s += 1
+        }
+        if irreducible {
+          break
+        }
+      }
+      if irreducible || preheader_edges.is_empty() {
+        continue
+      }
+      let mut loop_has_call = false
+      let loop_busy = Array::make(regs.num_slots, false)
+      let mut b = 0
+      while b < nb {
+        if in_loop[b] {
+          let blk = prog.blocks[b]
+          let mut pki = 0
+          while pki < blk.params.length() {
+            if homes[blk.params[pki].id] is Some(Reg(pr)) {
+              loop_busy[regs.ensure_slot(pr)] = true
+            }
+            pki += 1
+          }
+          let mut ii = 0
+          while ii < blk.insts.length() {
+            let inst = blk.insts[ii]
+            if inst.is_call {
+              loop_has_call = true
+            }
+            let mut oj = 0
+            while oj < inst.operands.length() {
+              let op = inst.operands[oj]
+              match op {
+                Use(_, FixedReg(p)) => { loop_busy[regs.ensure_slot(p)] = true }
+                Def(_, FixedReg(p)) => { loop_busy[regs.ensure_slot(p)] = true }
+                EarlyDef(_, FixedReg(p)) => {
+                  loop_busy[regs.ensure_slot(p)] = true
+                }
+                Clobber(p) => { loop_busy[regs.ensure_slot(p)] = true }
+                _ => ()
+              }
+              match op {
+                Def(v, _) =>
+                  if homes[v.id] is Some(Reg(p)) {
+                    loop_busy[regs.ensure_slot(p)] = true
+                  }
+                EarlyDef(v, _) =>
+                  if homes[v.id] is Some(Reg(p)) {
+                    loop_busy[regs.ensure_slot(p)] = true
+                  }
+                _ => ()
+              }
+              oj += 1
+            }
+            ii += 1
+          }
+          if df.reachable[b] {
+            let b_range = [
+              (
+                ProgPoint::use_pt(df.blk_start[b]).raw(),
+                ProgPoint::use_pt(df.blk_end[b]).raw(),
+              ),
+            ]
+            let mut v = 0
+            while v < nv {
+              if homes[v] is Some(Reg(p)) &&
+                ranges_intersect(intervals[v].ranges, b_range) {
+                loop_busy[regs.ensure_slot(p)] = true
+              }
+              v += 1
+            }
+          }
+          let promo_vals = promoted_in_block[b].values().to_array()
+          let mut pvi = 0
+          while pvi < promo_vals.length() {
+            loop_busy[regs.ensure_slot(promo_vals[pvi])] = true
+            pvi += 1
+          }
+        }
+        b += 1
+      }
+      let hparams = prog.blocks[header].params
+      let mut hpi = 0
+      while hpi < hparams.length() {
+        if homes[hparams[hpi].id] is Some(Reg(pr)) {
+          loop_busy[regs.ensure_slot(pr)] = true
+        }
+        hpi += 1
+      }
+      let header_live_in = df.live_in[header].to_list(nv)
+      let mut hli = 0
+      while hli < header_live_in.length() {
+        let v = header_live_in[hli]
+        hli += 1
+        guard homes[v] is Some(Stack(sl)) else { continue }
+        let mut already_promoted = false
+        let mut def_in_loop = false
+        let mut uses_in_loop = 0
+        let mut lb = 0
+        while lb < nb {
+          if in_loop[lb] {
+            if promoted_in_block[lb].contains(v) {
+              already_promoted = true
+              break
+            }
+            let blk = prog.blocks[lb]
+            let mut pki = 0
+            while pki < blk.params.length() {
+              if blk.params[pki].id == v {
+                def_in_loop = true
+              }
+              pki += 1
+            }
+            let mut ii = 0
+            while ii < blk.insts.length() {
+              let ops = blk.insts[ii].operands
+              let mut oj = 0
+              while oj < ops.length() {
+                match ops[oj] {
+                  Def(dv, _) => if dv.id == v { def_in_loop = true }
+                  EarlyDef(dv, _) => if dv.id == v { def_in_loop = true }
+                  Use(uv, _) => if uv.id == v { uses_in_loop += 1 }
+                  _ => ()
+                }
+                oj += 1
+              }
+              ii += 1
+            }
+          }
+          lb += 1
+        }
+        if already_promoted || def_in_loop || uses_in_loop == 0 {
+          continue
+        }
+        let pool = regs.pool_for(sl.class)
+        let mut chosen : PReg? = None
+        let mut pi = 0
+        while pi < pool.length() {
+          let p = pool[pi]
+          pi += 1
+          if loop_has_call && is_caller_saved(p) {
+            continue
+          }
+          if !loop_busy[regs.ensure_slot(p)] {
+            chosen = Some(p)
+            break
+          }
+        }
+        if chosen is Some(lp) {
+          loop_busy[regs.ensure_slot(lp)] = true
+          let mut pb = 0
+          while pb < nb {
+            if in_loop[pb] {
+              promoted_in_block[pb][v] = lp
+            }
+            pb += 1
+          }
+          let mut pei = 0
+          while pei < preheader_edges.length() {
+            let pe = preheader_edges[pei]
+            extra_edge_pairs[pe.0][pe.1].push((Stack(sl), Reg(lp)))
+            pei += 1
+          }
+          regs.record_callee(lp)
+          num_splits += 1
+        }
+      }
+    }
+  }
+  num_splits
+}

@@ -1,0 +1,133 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/regalloc/typed"
+
+import {
+  "graft-contrib/regalloc",
+  "graft-contrib/regalloc/isa/abi",
+  "moonbitlang/core/debug",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct AArch64Target {
+  abi : @abi.Arm64Abi
+}
+pub fn AArch64Target::new(abi? : @abi.Arm64Abi) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct BankAuditEntry {
+  reg_class : @regalloc.RegClass
+  capacity : Int32
+  allocatable : Int32
+  caller_saved : Int32
+  callee_saved : Int32
+  scratch : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct BankSpec {
+  reg_class : @regalloc.RegClass
+  capacity : Int32
+  preferred : Array[Int32]
+  non_preferred : Array[Int32]
+  caller_saved : Array[Int32]
+  scratch : Int32
+}
+pub fn BankSpec::new(reg_class~ : @regalloc.RegClass, capacity~ : Int32, preferred~ : Array[Int32], non_preferred? : Array[Int32], caller_saved? : Array[Int32], scratch~ : Int32) -> Self
+pub impl MachineBankSpec for BankSpec
+
+#derive(Eq, @debug.Debug)
+type BoundedBankData[Tag]
+pub fn[Tag] BoundedBankData::allocatable_mask(Self[Tag]) -> RegSetData[Tag]
+pub fn[Tag] BoundedBankData::caller_saved(Self[Tag]) -> Array[Int32]
+pub fn[Tag] BoundedBankData::caller_saved_mask(Self[Tag]) -> RegSetData[Tag]
+pub fn[Tag] BoundedBankData::capacity(Self[Tag]) -> Int32
+pub fn[Tag] BoundedBankData::non_preferred(Self[Tag]) -> Array[Int32]
+pub fn[Tag] BoundedBankData::preferred(Self[Tag]) -> Array[Int32]
+pub fn[Tag] BoundedBankData::reg_class(Self[Tag]) -> @regalloc.RegClass
+pub fn[Tag] BoundedBankData::scratch(Self[Tag]) -> Int32
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) struct FrameSlot {
+  index : Int32
+  class : @regalloc.RegClass
+  byte_offset : Int32
+  byte_size : Int32
+}
+pub fn FrameSlot::from_spill(@regalloc.SpillSlot) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct MachineBankInfo {
+  reg_class : @regalloc.RegClass
+  capacity : Int32
+  preferred : Array[Int32]
+  non_preferred : Array[Int32]
+  caller_saved : Array[Int32]
+  scratch : Int32
+}
+
+#derive(@debug.Debug)
+type RegSetData[Tag]
+pub impl[Tag] Eq for RegSetData[Tag]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RiscV64Target {
+}
+pub fn RiscV64Target::new() -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum RiscVBank {
+  XInt
+  FDouble
+  VVec
+}
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum RiscVPReg {
+  X(Int32)
+  F(Int32)
+  V(Int32)
+}
+pub fn RiscVPReg::mnemonic(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SsaFunc {
+  name : String
+  program : @regalloc.Program
+}
+pub fn SsaFunc::new(String, @regalloc.Program) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TargetAllocation[P, B, S] {
+  target_name : String
+  func_name : String
+  output : @regalloc.AllocOutput
+  used_callee_saved : Array[P]
+  home_slots : Array[TargetSlot[P, S]?]
+  bank_spills : Array[(B, Int32)]
+}
+pub fn[P, B, S] TargetAllocation::home_of(Self[P, B, S], @regalloc.VReg) -> TargetSlot[P, S]?
+pub fn[P, B, S] TargetAllocation::total_spills(Self[P, B, S]) -> Int32
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum TargetSlot[P, S] {
+  Phys(P)
+  Spill(S)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct X86_64Target {
+  abi : @abi.X86Abi
+}
+pub fn X86_64Target::new(@abi.X86Abi) -> Self
+
+// Type aliases
+
+// Traits
+pub(open) trait MachineBankSpec {
+  fn bank_info(Self) -> MachineBankInfo
+}

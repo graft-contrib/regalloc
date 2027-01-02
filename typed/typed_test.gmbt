@@ -1,0 +1,328 @@
+///|
+/// Custom downstream `RegTarget` + `RegFunction` proving open `AssocTrait`
+/// extensibility across package boundaries with zero-virtualization lowering.
+#derive(Eq, Hash, Debug)
+enum MipsBank {
+  Gpr32
+  Fpr64
+  Msa128
+}
+
+///|
+#derive(Eq, Hash, Debug)
+enum MipsPReg {
+  R(Int32)
+  F(Int32)
+  W(Int32)
+}
+
+///|
+#derive(Eq, Hash, Debug)
+struct MipsSpill {
+  slot : Int32
+  offset_bytes : Int32
+}
+
+///|
+struct Mips64Target {}
+
+///|
+impl @typed.RegTarget for Mips64Target {
+  type PReg = MipsPReg
+  type Bank = MipsBank
+  type SpillSlot = MipsSpill
+  fn target_name(self) {
+    ignore(self)
+    "mips64-n64"
+  }
+  fn build_env(self) {
+    ignore(self)
+    @regalloc.MachineEnv::new(
+      preferred_int=[
+        @regalloc.PReg::int(4),
+        @regalloc.PReg::int(5),
+        @regalloc.PReg::int(6),
+      ],
+      non_preferred_int=[@regalloc.PReg::int(16), @regalloc.PReg::int(17)],
+      preferred_float=[@regalloc.PReg::float(0), @regalloc.PReg::float(2)],
+      non_preferred_float=[
+        @regalloc.PReg::float(20),
+        @regalloc.PReg::float(22),
+      ],
+      caller_saved_int=[
+        @regalloc.PReg::int(4),
+        @regalloc.PReg::int(5),
+        @regalloc.PReg::int(6),
+      ],
+      caller_saved_float=[@regalloc.PReg::float(0), @regalloc.PReg::float(2)],
+      scratch_int=@regalloc.PReg::int(1),
+      scratch_float=@regalloc.PReg::float(30),
+    )
+  }
+  fn bank_of_class(self, cls) {
+    ignore(self)
+    match cls {
+      Int => MipsBank::Gpr32
+      Float => MipsBank::Fpr64
+      Vector => MipsBank::Msa128
+    }
+  }
+  fn decode_reg(self, p) {
+    ignore(self)
+    match p.class {
+      Int => MipsPReg::R(p.index)
+      Float => MipsPReg::F(p.index)
+      Vector => MipsPReg::W(p.index)
+    }
+  }
+  fn encode_reg(self, p) {
+    ignore(self)
+    match p {
+      R(i) => @regalloc.PReg::int(i)
+      F(i) => @regalloc.PReg::float(i)
+      W(i) => @regalloc.PReg::vec(i)
+    }
+  }
+  fn decode_spill(self, s) {
+    ignore(self)
+    { slot: s.index, offset_bytes: s.index * 8, }
+  }
+}
+
+///|
+#derive(Eq, Hash, Debug)
+struct MirBlock {
+  raw : Int32
+}
+
+///|
+#derive(Eq, Debug)
+struct MirInst {
+  op_count : Int32
+  is_call : Bool
+}
+
+///|
+struct MirFunction {
+  symbol : String
+  prog : @regalloc.Program
+}
+
+///|
+impl @typed.RegFunction for MirFunction {
+  type Inst = MirInst
+  type Block = MirBlock
+  fn fn_name(self) {
+    self.symbol
+  }
+  fn to_program(self) {
+    self.prog
+  }
+  fn block_count(self) {
+    self.prog.blocks.length()
+  }
+  fn inst_at(self, block, idx) {
+    let inst = self.prog.blocks[block.raw].insts[idx]
+    { op_count: inst.operands.length(), is_call: inst.is_call, }
+  }
+  fn block_id(self, block) {
+    ignore(self)
+    @regalloc.BlockId::new(block.raw)
+  }
+}
+
+///|
+/// Cross-package `pub(all) struct` composed of `@isa.BankConfig[B]` fields,
+/// proving `FromStruct[T]` + `All[..., @isa.BankDescriptor]` works across packages.
+pub(all) struct CrossPkgIsaMachine {
+  gpr : @isa.BankConfig[@isa.GprBank]
+  fpr : @isa.BankConfig[@isa.FprBank]
+}
+
+///|
+test "const N RegSet bitsets validate capacity across 16, 32, and 128-reg banks" {
+  let s16 : @typed.RegSet[16] = @typed.regset_empty[16]()
+  assert_eq(@typed.regset_capacity[16](s16), 16)
+  assert_eq(@typed.regset_word_count[16](s16), 1)
+  assert_eq(@typed.regset_count[16](s16), 0)
+  assert_eq(@typed.regset_first_set[16](s16), None)
+  assert_eq(@typed.regset_first_free[16](s16), Some(0))
+
+  let s16_a = s16 |> @typed.regset_with_const[16, 0]
+    |> @typed.regset_with_const[16, 3]
+    |> @typed.regset_with_const[16, 15]
+  assert_true(@typed.regset_contains_const[16, 0](s16_a))
+  assert_true(@typed.regset_contains_const[16, 3](s16_a))
+  assert_true(@typed.regset_contains_const[16, 15](s16_a))
+  assert_false(@typed.regset_contains_const[16, 7](s16_a))
+  assert_eq(@typed.regset_to_array[16](s16_a), [0, 3, 15])
+  assert_eq(@typed.regset_first_free[16](s16_a), Some(1))
+
+  let full16 : @typed.RegSet[16] = @typed.regset_full[16]()
+  assert_eq(@typed.regset_count[16](full16), 16)
+  assert_eq(@typed.regset_first_free[16](full16), None)
+  assert_true(@typed.regset_is_subset[16](s16_a, full16))
+  let diff16 = @typed.regset_diff[16](full16, s16_a)
+  assert_eq(@typed.regset_count[16](diff16), 13)
+  assert_true(@typed.regset_is_disjoint[16](s16_a, diff16))
+  assert_eq(@typed.regset_union[16](s16_a, diff16), full16)
+  assert_eq(@typed.regset_intersect[16](s16_a, full16), s16_a)
+  assert_eq(@typed.regset_not[16](s16_a), diff16)
+  assert_eq(@typed.regset_not[16](full16), s16)
+  assert_eq(@typed.regset_not[16](s16), full16)
+
+  // Non-64-multiple multi-word bank (100 regs -> 2 words, 36 active bits in word 1)
+  let s100 : @typed.RegSet[100] = @typed.regset_empty[100]()
+  assert_eq(@typed.regset_word_count[100](s100), 2)
+  let full100 = @typed.regset_not[100](s100)
+  assert_eq(@typed.regset_count[100](full100), 100)
+  assert_eq(@typed.regset_first_free[100](full100), None)
+  assert_eq(full100, @typed.regset_full[100]())
+  let s100_edge = @typed.regset_with_const[100, 99](s100)
+  assert_eq(@typed.regset_count[100](@typed.regset_not[100](s100_edge)), 99)
+  assert_false(@typed.regset_contains[100](full100, 100))
+
+  // Multi-word 128-register bank (2 x UInt64 words)
+  let s128 : @typed.RegSet[128] = @typed.regset_empty[128]()
+  assert_eq(@typed.regset_capacity[128](s128), 128)
+  assert_eq(@typed.regset_word_count[128](s128), 2)
+  let s128_set = s128 |> @typed.regset_with_const[128, 5]
+    |> @typed.regset_with_const[128, 64]
+    |> @typed.regset_with_const[128, 127]
+  assert_eq(@typed.regset_to_array[128](s128_set), [5, 64, 127])
+  let s128_rem = @typed.regset_remove[128](s128_set, 64)
+  assert_eq(@typed.regset_to_array[128](s128_rem), [5, 127])
+
+  // regset_from_pregs validates capacity bounds at runtime
+  let from_p = @typed.regset_from_pregs[16](
+    [@regalloc.PReg::int(2), @regalloc.PReg::int(11)],
+  )
+  assert_eq(@typed.regset_to_array[16](from_p), [2, 11])
+  let bad_p = try {
+    let _ = @typed.regset_from_pregs[16]([@regalloc.PReg::int(16)])
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+  assert_true(bad_p)
+}
+
+///|
+test "AssocTrait RegTarget + RegFunction + Match Types instantiate for built-in and custom targets" {
+  let b = @regalloc.ProgramBuilder::new()
+  let bb = b.new_block()
+  let x = b.new_int()
+  let f = b.new_float()
+  let y = b.new_int()
+  let _ = b.emit(
+    bb,
+    [@regalloc.Operand::def_any(x), @regalloc.Operand::def_any(f)],
+  )
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(y)], is_call=true)
+  let _ = b.emit(
+    bb,
+    [
+      @regalloc.Operand::use_any(x),
+      @regalloc.Operand::use_any(f),
+      @regalloc.Operand::use_any(y),
+    ],
+  )
+  let prog = b.build()
+
+  // Built-in targets + SsaFunc with Match Type projections
+  let x86 = @typed.X86_64Target::new(@abi.Win64)
+  let ssa = @typed.SsaFunc::new("cross_call", prog)
+  let x86_alloc = @typed.allocate_for_target[@typed.X86_64Target, @typed.SsaFunc, true](
+    x86,
+    ssa,
+  )
+  assert_eq(x86_alloc.total_spills(), 0)
+  let blk0 : @typed.FuncBlockOf[@typed.SsaFunc] = bb
+  let call_inst : @typed.FuncInstOf[@typed.SsaFunc] = @typed.func_inst_at(
+    ssa,
+    blk0,
+    1,
+  )
+  assert_true(call_inst.is_call)
+  let x86_p : @typed.TargetPRegOf[@typed.X86_64Target] = @typed.inst_operand_reg(
+    x86,
+    ssa,
+    x86_alloc,
+    blk0,
+    2,
+    1,
+  )
+  let win_xmm_ok = match x86_p {
+    @abi.Xmm(n) => n >= 6 && n <= 14
+    _ => false
+  }
+  assert_true(win_xmm_ok)
+  let x86_bank : @typed.TargetBankOf[@typed.X86_64Target] = x86.bank_of_class(
+    @regalloc.Float,
+  )
+  assert_eq(x86_bank, @abi.Fpr64)
+  let x86_spill : @typed.TargetSpillOf[@typed.X86_64Target] = x86.decode_spill(
+    @regalloc.SpillSlot::new(2, @regalloc.Int),
+  )
+  assert_eq(x86_spill.byte_offset, 16)
+
+  // Fast unchecked mode (`const VERIFY = false`) on AArch64Target
+  let arm = @typed.AArch64Target::new()
+  let arm_alloc = @typed.allocate_for_target[@typed.AArch64Target, @typed.SsaFunc, false](
+    arm,
+    ssa,
+  )
+  assert_eq(arm_alloc.total_spills(), 0)
+  let arm_x : @typed.TargetPRegOf[@typed.AArch64Target] = @typed.inst_operand_reg(
+    arm,
+    ssa,
+    arm_alloc,
+    blk0,
+    2,
+    0,
+  )
+  assert_eq(arm_x, @abi.X(19))
+
+  // Custom downstream Mips64Target + MirFunction (open AssocTrait extensibility)
+  let mips : Mips64Target = Mips64Target::{ }
+  let mir : MirFunction = { symbol: "mips_call", prog, }
+  let mips_alloc = @typed.allocate_for_target[Mips64Target, MirFunction, true](
+    mips,
+    mir,
+  )
+  assert_eq(mips_alloc.target_name, "mips64-n64")
+  assert_eq(mips_alloc.func_name, "mips_call")
+  assert_eq(mips_alloc.total_spills(), 0)
+  let mips_blk : MirBlock = { raw: 0, }
+  let mips_inst = @typed.func_inst_at(mir, mips_blk, 1)
+  assert_true(mips_inst.is_call)
+  assert_eq(mips_inst.op_count, 1)
+  let mips_x = @typed.inst_operand_reg(mips, mir, mips_alloc, mips_blk, 2, 0)
+  let mips_f = @typed.inst_operand_reg(mips, mir, mips_alloc, mips_blk, 2, 1)
+  assert_true(mips_x == R(16) || mips_x == R(17))
+  assert_true(mips_f == F(20) || mips_f == F(22))
+  assert_true(mips_alloc.home_of(x) is Some(@typed.Phys(_)))
+}
+
+///|
+test "cross-package FromStruct[T] + All[@isa.BankDescriptor] validates Isa machine struct" {
+  let spec : CrossPkgIsaMachine = {
+    gpr: @isa.BankConfig::new(
+      preferred=[@isa.TypedPReg::new(0), @isa.TypedPReg::new(1)],
+      non_preferred=[@isa.TypedPReg::new(2)],
+      caller_saved=[@isa.TypedPReg::new(0)],
+      scratch=@isa.TypedPReg::new(15),
+    ),
+    fpr: @isa.BankConfig::new(
+      preferred=[@isa.TypedPReg::new(0)],
+      non_preferred=[@isa.TypedPReg::new(1)],
+      caller_saved=[@isa.TypedPReg::new(0)],
+      scratch=@isa.TypedPReg::new(15),
+    ),
+  }
+  let env = @typed.validate_isa_machine_struct[CrossPkgIsaMachine](spec)
+  assert_eq(env.total_int_regs(), 3)
+  assert_eq(env.total_float_regs(), 2)
+  assert_eq(env.callee_saved_int().length(), 2)
+}

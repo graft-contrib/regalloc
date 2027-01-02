@@ -1,0 +1,590 @@
+///|
+fn[T] fail_diag(
+  msg : String,
+  span~ : @elab.Span = @elab.Span::empty(),
+  note? : String,
+  suggestion? : (String, String),
+) -> T raise @elab.ElabFail {
+  let mut d = @elab.Diag::error(msg, span~)
+  if note is Some(n) {
+    d = d.with_note(n)
+  }
+  if suggestion is Some((smsg, repl)) {
+    d = d.with_suggestion(
+      {
+        message: smsg,
+        replacement: repl,
+        span,
+        applicability: @elab.SuggestionApplicability::HasPlaceholders,
+      },
+    )
+  }
+  raise @elab.ElabFail::Failed(d)
+}
+
+///|
+fn doc_item(doc : String, item : @elab.Quote) -> @elab.Quote {
+  if doc.is_empty() {
+    item
+  } else {
+    @elab.Quote::join([@elab.Quote::doc(doc), item], "")
+  }
+}
+
+///|
+fn vis_prefix(is_pub : Bool) -> @elab.Quote {
+  if is_pub {
+    let qb = @elab.QuoteBuilder::new()
+    qb.push_tokens("pub ")
+    qb.finish()
+  } else {
+    @elab.Quote::empty()
+  }
+}
+
+///|
+fn parse_attr_kv(
+  args : @elab.Syntax,
+) -> Map[String, String] raise @elab.ElabFail {
+  let out : Map[String, String] = Map([])
+  for arg in @schema.parse_attr_args(args) {
+    match arg {
+      Pos(raw~, ..) => {
+        let k = raw.trim().to_owned()
+        if !k.is_empty() {
+          out[k] = "true"
+        }
+      }
+      Kv(key~, val~, ..) => {
+        let trimmed = val.trim().to_owned()
+        out[key] = @elab.unescape_string_lit(trimmed).unwrap_or(trimmed)
+      }
+    }
+  }
+  out
+}
+
+///|
+fn is_int32_ty(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(Int) => true
+    Named({ name: "Int" | "Int32", .. }, args) if args.is_empty() => true
+    _ => false
+  }
+}
+
+///|
+fn is_reg_class_ty(ty : @elab.Ty) -> Bool {
+  match ty {
+    Named({ name: "RegClass", .. }, args) if args.is_empty() => true
+    _ => false
+  }
+}
+
+///|
+fn reg_class_ctor_variant(name : String) -> (String, String)? {
+  match name {
+    "int" => Some(("Int", "integer"))
+    "float" => Some(("Float", "floating-point"))
+    "vec" => Some(("Vector", "vector"))
+    _ => None
+  }
+}
+
+///|
+/// `graft/vm` declaration macro generating typed dense index handle
+/// constructors (`Name::new`) and optional Wimmer-Franz sub-instruction
+/// `ProgPoint` helpers by inspecting the target `StructView`.
+#graft.decl_elab("index_handle")
+pub fn expand_index_handle(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(target~, args~, span~, ..) else {
+    fail_diag("regalloc_gen::index_handle must be used as an attribute macro")
+  }
+  guard target is Struct(sv) else {
+    fail_diag(
+      "regalloc_gen::index_handle must be attached to a struct declaration",
+      span~,
+      note="expected a single-field Int32 dense index struct such as `BlockId` or `ProgPoint`",
+    )
+  }
+  let name = sv.name
+  let fields = sv.fields
+  if fields.length() != 1 || !is_int32_ty(fields[0].ty) {
+    fail_diag(
+      "regalloc_gen::index_handle on '\{name}' requires exactly one `Int32` field",
+      span~,
+      note="found \{fields.length()} field(s)",
+      suggestion=(
+        "declare a single `Int32` index field",
+        "struct \{name} { id : Int32 }",
+      ),
+    )
+  }
+  let kv = parse_attr_kv(args)
+  let ty_id = @elab.Ident::raw(name)
+  let f_id = @elab.Ident::raw(fields[0].name)
+  let vis = vis_prefix(sv.vis.is_pub())
+  let is_prog_point = match kv.get("prog_point") {
+    Some(v) => @elab.parse_bool_lit(v) == Some(true)
+    None => false
+  }
+  let items : Array[@elab.Quote] = []
+  if is_prog_point {
+    items.push(
+      doc_item(
+        "Even Wimmer-Franz sub-instruction slot (`2 * pos`) for Use / EarlyDef / Snapshot.",
+        @graft.quote! {
+          $(vis)fn $ty_id::use_pt(pos : Int32) -> $ty_id {
+            $ty_id::{ $f_id: 2 * pos }
+          }
+        },
+      ),
+    )
+    items.push(
+      doc_item(
+        "Odd Wimmer-Franz sub-instruction slot (`2 * pos + 1`) for Def.",
+        @graft.quote! {
+          $(vis)fn $ty_id::def_pt(pos : Int32) -> $ty_id {
+            $ty_id::{ $f_id: 2 * pos + 1 }
+          }
+        },
+      ),
+    )
+    items.push(
+      doc_item(
+        "Returns the raw dense sub-instruction slot coordinate.",
+        @graft.quote! {
+          $(vis)fn $ty_id::raw(self : $ty_id) -> Int32 {
+            self.$f_id
+          }
+        },
+      ),
+    )
+  } else {
+    items.push(
+      doc_item(
+        "Constructs a `\{name}` from a dense `Int32` index.",
+        @graft.quote! {
+          $(vis)fn $ty_id::new($f_id : Int32) -> $ty_id {
+            $ty_id::{ $f_id }
+          }
+        },
+      ),
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="index_handle(\{name})",
+  )
+}
+
+///|
+/// `graft/vm` declaration macro generating constructors (`new`, plus
+/// optional per-class `int` / `float` / `vec` helpers) for register-classed
+/// handles (`PReg`, `VReg`, `SpillSlot`), preserving exact declared field order.
+#graft.decl_elab("classed_handle")
+pub fn expand_classed_handle(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(target~, args~, span~, ..) else {
+    fail_diag("regalloc_gen::classed_handle must be used as an attribute macro")
+  }
+  guard target is Struct(sv) else {
+    fail_diag(
+      "regalloc_gen::classed_handle must be attached to a struct declaration",
+      span~,
+      note="expected a 2-field struct combining `RegClass` and `Int32`",
+    )
+  }
+  let name = sv.name
+  let fields = sv.fields
+  if fields.length() != 2 {
+    fail_diag(
+      "regalloc_gen::classed_handle on '\{name}' requires exactly 2 fields (`RegClass` and `Int32`)",
+      span~,
+      note="found \{fields.length()} field(s)",
+    )
+  }
+  let f0 = fields[0]
+  let f1 = fields[1]
+  let (cls_field, idx_field, class_first) = if is_reg_class_ty(f0.ty) &&
+    is_int32_ty(f1.ty) {
+    (f0.name, f1.name, true)
+  } else if is_int32_ty(f0.ty) && is_reg_class_ty(f1.ty) {
+    (f1.name, f0.name, false)
+  } else {
+    fail_diag(
+      "regalloc_gen::classed_handle on '\{name}' expects one `RegClass` and one `Int32` field (got `\{f0.ty.to_source()}`, `\{f1.ty.to_source()}`)",
+      span~,
+    )
+  }
+  let kv = parse_attr_kv(args)
+  let ty_id = @elab.Ident::raw(name)
+  let cls_id = @elab.Ident::raw(cls_field)
+  let idx_id = @elab.Ident::raw(idx_field)
+  let vis = vis_prefix(sv.vis.is_pub())
+  let items : Array[@elab.Quote] = []
+  if class_first {
+    items.push(
+      doc_item(
+        "Constructs a `\{name}` with explicit register `\{cls_field}` and `\{idx_field}`.",
+        @graft.quote! {
+          $(vis)fn $ty_id::new($cls_id : RegClass, $idx_id : Int32) -> $ty_id {
+            { $cls_id, $idx_id, }
+          }
+        },
+      ),
+    )
+  } else {
+    items.push(
+      doc_item(
+        "Constructs a `\{name}` with explicit `\{idx_field}` and register `\{cls_field}`.",
+        @graft.quote! {
+          $(vis)fn $ty_id::new($idx_id : Int32, $cls_id : RegClass) -> $ty_id {
+            { $idx_id, $cls_id, }
+          }
+        },
+      ),
+    )
+  }
+  if kv.get("ctors") is Some(raw_ctors) && !raw_ctors.trim().is_empty() {
+    for ctor in @elab.split_csv_args(raw_ctors) {
+      guard reg_class_ctor_variant(ctor) is Some((variant, desc)) else {
+        fail_diag(
+          "regalloc_gen::classed_handle on '\{name}': unknown bank ctor '\{ctor}'",
+          span~,
+          note="supported bank ctors are `int`, `float`, `vec`",
+        )
+      }
+      let ctor_id = @elab.Ident::raw(ctor)
+      let var_id = @elab.Ident::raw(variant)
+      let body = if class_first {
+        @graft.quote! {
+          $(vis)fn $ty_id::$ctor_id($idx_id : Int32) -> $ty_id {
+            { $cls_id: $var_id, $idx_id, }
+          }
+        }
+      } else {
+        @graft.quote! {
+          $(vis)fn $ty_id::$ctor_id($idx_id : Int32) -> $ty_id {
+            { $idx_id, $cls_id: $var_id, }
+          }
+        }
+      }
+      items.push(doc_item("Constructs a \{desc} `\{name}`.", body))
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="classed_handle(\{name})",
+  )
+}
+
+///|
+fn quote_operand_ctor(
+  vis : @elab.Quote,
+  ty_name : String,
+  fn_name : String,
+  variant : String,
+  constraint_ctor : String,
+  extra_param : (String, String)?,
+  doc : String,
+) -> @elab.Quote {
+  let ty_id = @elab.Ident::raw(ty_name)
+  let fn_id = @elab.Ident::raw(fn_name)
+  let var_id = @elab.Ident::raw(variant)
+  let ctor_id = @elab.Ident::raw(constraint_ctor)
+  let body = match extra_param {
+    Some((pname, pty)) => {
+      let pid = @elab.Ident::raw(pname)
+      let pty_id = @elab.Ident::raw(pty)
+      @graft.quote! {
+        $(vis)fn $ty_id::$fn_id(v : VReg, $pid : $pty_id) -> $ty_id {
+          $var_id(v, $ctor_id($pid))
+        }
+      }
+    }
+    None =>
+      @graft.quote! {
+        $(vis)fn $ty_id::$fn_id(v : VReg) -> $ty_id {
+          $var_id(v, $ctor_id)
+        }
+      }
+  }
+  doc_item(doc, body)
+}
+
+///|
+/// `graft/vm` declaration macro validating `Operand` variants via
+/// `EnumView` and generating its constructors.
+#graft.decl_elab("operand_ctors")
+pub fn expand_operand_ctors(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(target~, span~, ..) else {
+    fail_diag("regalloc_gen::operand_ctors must be used as an attribute macro")
+  }
+  guard target is Enum(ev) else {
+    fail_diag(
+      "regalloc_gen::operand_ctors must be attached to an enum declaration",
+      span~,
+    )
+  }
+  let name = ev.name
+  let mut has_use = false
+  let mut has_def = false
+  let mut has_early = false
+  for v in ev.variants {
+    match v.name {
+      "Use" => has_use = true
+      "Def" => has_def = true
+      "EarlyDef" => has_early = true
+      _ => ()
+    }
+  }
+  if !has_use || !has_def || !has_early {
+    fail_diag(
+      "regalloc_gen::operand_ctors on '\{name}' requires `Use`, `Def`, and `EarlyDef` variants",
+      span~,
+    )
+  }
+  let vis = vis_prefix(ev.vis.is_pub())
+  let items : Array[@elab.Quote] = [
+    quote_operand_ctor(
+      vis,
+      name,
+      "use_any",
+      "Use",
+      "AnyReg",
+      None,
+      "Use operand requiring any register.",
+    ),
+    quote_operand_ctor(
+      vis,
+      name,
+      "use_any_loc",
+      "Use",
+      "Any",
+      None,
+      "Use operand allowing any register or stack slot.",
+    ),
+    quote_operand_ctor(
+      vis,
+      name,
+      "use_fixed",
+      "Use",
+      "FixedReg",
+      Some(("p", "PReg")),
+      "Use operand pinned to physical register `p`.",
+    ),
+    quote_operand_ctor(
+      vis,
+      name,
+      "def_any",
+      "Def",
+      "AnyReg",
+      None,
+      "Def operand requiring any register.",
+    ),
+    quote_operand_ctor(
+      vis,
+      name,
+      "def_any_loc",
+      "Def",
+      "Any",
+      None,
+      "Def operand allowing any register or stack slot.",
+    ),
+    quote_operand_ctor(
+      vis,
+      name,
+      "def_fixed",
+      "Def",
+      "FixedReg",
+      Some(("p", "PReg")),
+      "Def operand pinned to physical register `p`.",
+    ),
+    quote_operand_ctor(
+      vis,
+      name,
+      "def_reuse",
+      "Def",
+      "ReuseInput",
+      Some(("input_idx", "Int32")),
+      "Def operand reusing the register assigned to input `input_idx`.",
+    ),
+    quote_operand_ctor(
+      vis,
+      name,
+      "early_def_any",
+      "EarlyDef",
+      "AnyReg",
+      None,
+      "Early-clobber def operand requiring any register disjoint from all uses.",
+    ),
+    quote_operand_ctor(
+      vis,
+      name,
+      "early_def_fixed",
+      "EarlyDef",
+      "FixedReg",
+      Some(("p", "PReg")),
+      "Early-clobber def operand pinned to physical register `p`.",
+    ),
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="operand_ctors(\{name})",
+  )
+}
+
+///|
+/// `graft/vm` declaration macro generating a dense 64-bit word-backed
+/// bitset (`const BitSet = @regalloc_gen.dense_bitset! { priv }`).
+#graft.decl_elab("dense_bitset")
+pub fn expand_dense_bitset(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(const_name~, raw_body~, span~, ..) else {
+    fail_diag(
+      "@regalloc_gen.dense_bitset! must be bound via `const Name = @regalloc_gen.dense_bitset! { priv }`",
+    )
+  }
+  let name = const_name.trim().to_owned()
+  if name.is_empty() {
+    fail_diag(
+      "@regalloc_gen.dense_bitset! must be bound via `const Name = @regalloc_gen.dense_bitset! { priv }`",
+      span~,
+    )
+  }
+  let mode = raw_body.trim().to_owned()
+  let is_pub = if mode == "" || mode == "priv" {
+    false
+  } else if mode == "pub" {
+    true
+  } else {
+    fail_diag(
+      "@regalloc_gen.dense_bitset! visibility must be `priv` or `pub` (got '\{mode}')",
+      span~,
+    )
+  }
+  let ty_id = @elab.Ident::raw(name)
+  let vis = vis_prefix(is_pub)
+  let struct_decl = if is_pub {
+    @graft.quote! {
+      pub struct $ty_id {
+        words : Array[UInt64]
+      }
+    }
+  } else {
+    @graft.quote! {
+      priv struct $ty_id {
+        words : Array[UInt64]
+      }
+    }
+  }
+  let items : Array[@elab.Quote] = [
+    struct_decl,
+    @graft.quote! {
+      $(vis)fn $ty_id::new(bits : Int32) -> $ty_id {
+        let nwords = if bits <= 0 { 0 } else { (bits + 63) / 64 }
+        $ty_id::{ words: Array::make(nwords, 0UL) }
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::set(self : $ty_id, bit : Int32) -> Bool {
+        let w = bit / 64
+        let mask = 1UL << (bit % 64)
+        let old = self.words[w]
+        if (old & mask) != 0UL {
+          false
+        } else {
+          self.words[w] = old | mask
+          true
+        }
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::remove(self : $ty_id, bit : Int32) -> Unit {
+        let w = bit / 64
+        let mask = 1UL << (bit % 64)
+        self.words[w] = self.words[w] & mask.lnot()
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::clear(self : $ty_id) -> Unit {
+        for i in 0..<self.words.length() {
+          self.words[i] = 0UL
+        }
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::copy_from(self : $ty_id, other : $ty_id) -> Unit {
+        for i in 0..<self.words.length() {
+          self.words[i] = other.words[i]
+        }
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::union_into(self : $ty_id, other : $ty_id) -> Bool {
+        let mut changed = false
+        for i in 0..<self.words.length() {
+          let old = self.words[i]
+          let next = old | other.words[i]
+          if next != old {
+            self.words[i] = next
+            changed = true
+          }
+        }
+        changed
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::is_empty(self : $ty_id) -> Bool {
+        for w in self.words {
+          if w != 0UL {
+            return false
+          }
+        }
+        true
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::equals(self : $ty_id, other : $ty_id) -> Bool {
+        for i in 0..<self.words.length() {
+          if self.words[i] != other.words[i] {
+            return false
+          }
+        }
+        true
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::to_list(self : $ty_id, num_bits : Int32) -> Array[Int32] {
+        let out : Array[Int32] = []
+        for wi in 0..<self.words.length() {
+          let mut word = self.words[wi]
+          while word != 0UL {
+            let tz = word.ctz()
+            let bit = wi * 64 + tz
+            if bit < num_bits {
+              out.push(bit)
+            }
+            word = word & (word - 1UL)
+          }
+        }
+        out
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="dense_bitset(\{name})",
+  )
+}

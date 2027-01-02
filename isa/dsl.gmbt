@@ -1,0 +1,248 @@
+///|
+/// `using` / `given` bank-typed SSA IR Builder DSL.
+///
+/// Ambient `TypedIrBuilder` and active `@regalloc.BlockId` capabilities are
+/// threaded implicitly via Graft `using` / `given`, while bank-indexed
+/// operand constructors statically prevent mixing `GprBank`, `FprBank`, and
+/// `VecBank` virtual/physical registers at compile time.
+
+///|
+/// Bank-typed SSA IR builder wrapping `@regalloc.ProgramBuilder`.
+pub struct TypedIrBuilder {
+  inner : @regalloc.ProgramBuilder
+}
+
+///|
+pub fn TypedIrBuilder::new() -> TypedIrBuilder {
+  TypedIrBuilder::{ inner: @regalloc.ProgramBuilder::new(), }
+}
+
+///|
+pub fn TypedIrBuilder::build(self : TypedIrBuilder) -> @regalloc.Program {
+  self.inner.build()
+}
+
+///|
+/// Creates a fresh basic block (loop depth 0) in the ambient `TypedIrBuilder`.
+pub fn new_block() using (ir : TypedIrBuilder) -> @regalloc.BlockId {
+  ir.inner.new_block()
+}
+
+///|
+/// Creates a fresh basic block with explicit `loop_depth` hint in the ambient
+/// `TypedIrBuilder`.
+pub fn new_loop_block(loop_depth : Int32) using (
+  ir : TypedIrBuilder,
+) -> @regalloc.BlockId {
+  ir.inner.new_block(loop_depth~)
+}
+
+///|
+/// Sets the entry block of the ambient `TypedIrBuilder`.
+pub fn set_entry(block : @regalloc.BlockId) using (
+  ir : TypedIrBuilder,
+) -> Unit raise @regalloc.RegAllocError {
+  ir.inner.set_entry(block)
+}
+
+///|
+/// Allocates a fresh bank-typed virtual register `TypedVReg[B]` in the ambient
+/// `TypedIrBuilder`.
+pub fn[B : RegBank] new_vreg() using (ir : TypedIrBuilder) -> TypedVReg[B] {
+  let info : BankTag[B] = RegBank::bank_tag()
+  let v = ir.inner.new_vreg(info.reg_class)
+  TypedVReg::new(v.id)
+}
+
+///|
+/// Allocates a fresh rematerializable bank-typed virtual register `TypedVReg[B]`.
+pub fn[B : RegBank] new_remat() using (ir : TypedIrBuilder) -> TypedVReg[B] {
+  let info : BankTag[B] = RegBank::bank_tag()
+  let v = ir.inner.new_vreg(info.reg_class)
+  ir.inner.mark_remat(v)
+  TypedVReg::new(v.id)
+}
+
+///|
+/// Allocates a fresh GC-tracked general-purpose virtual register.
+pub fn new_gc_gpr() using (ir : TypedIrBuilder) -> TypedVReg[GprBank] {
+  TypedVReg::new(ir.inner.new_gc_int().id)
+}
+
+///|
+/// Adds a bank-typed SSA block parameter to `block`.
+pub fn[B : RegBank] add_param(block : @regalloc.BlockId) using (
+  ir : TypedIrBuilder,
+) -> TypedVReg[B] raise @regalloc.RegAllocError {
+  let info : BankTag[B] = RegBank::bank_tag()
+  let v = ir.inner.add_block_param(block, info.reg_class)
+  TypedVReg::new(v.id)
+}
+
+///|
+/// Emits a regular instruction into the ambient active block `blk`.
+pub fn emit_ops(ops : Array[@regalloc.Operand]) using (
+  ir : TypedIrBuilder,
+  blk : @regalloc.BlockId,
+) -> Int32 raise @regalloc.RegAllocError {
+  ir.inner.emit(blk, ops)
+}
+
+///|
+/// Emits a call instruction into the ambient active block `blk`.
+pub fn emit_call(ops : Array[@regalloc.Operand]) using (
+  ir : TypedIrBuilder,
+  blk : @regalloc.BlockId,
+) -> Int32 raise @regalloc.RegAllocError {
+  ir.inner.emit(blk, ops, is_call=true)
+}
+
+///|
+/// Emits a GC safepoint instruction into the ambient active block `blk`.
+pub fn emit_safepoint(ops : Array[@regalloc.Operand]) using (
+  ir : TypedIrBuilder,
+  blk : @regalloc.BlockId,
+) -> Int32 raise @regalloc.RegAllocError {
+  ir.inner.emit(blk, ops, is_safepoint=true)
+}
+
+///|
+/// Emits a call-safepoint instruction into the ambient active block `blk`.
+pub fn emit_call_safepoint(ops : Array[@regalloc.Operand]) using (
+  ir : TypedIrBuilder,
+  blk : @regalloc.BlockId,
+) -> Int32 raise @regalloc.RegAllocError {
+  ir.inner.emit(blk, ops, is_call=true, is_safepoint=true)
+}
+
+///|
+/// Adds an outgoing CFG branch edge with no block arguments from ambient `blk`.
+pub fn branch_to(target : @regalloc.BlockId) using (
+  ir : TypedIrBuilder,
+  blk : @regalloc.BlockId,
+) -> Unit raise @regalloc.RegAllocError {
+  ir.inner.branch(blk, target)
+}
+
+///|
+/// Adds an outgoing CFG branch edge carrying parallel block-parameter `args`
+/// from the ambient active block `blk` to `target`.
+pub fn branch_args(
+  target : @regalloc.BlockId,
+  args : Array[@regalloc.VReg],
+) using (
+  ir : TypedIrBuilder,
+  blk : @regalloc.BlockId,
+) -> Unit raise @regalloc.RegAllocError {
+  ir.inner.branch(blk, target, args~)
+}
+
+///|
+/// Attaches a cold deopt snapshot at `inst_idx` in the ambient active block `blk`.
+pub fn snapshot(inst_idx : Int32, live : Array[@regalloc.VReg]) using (
+  ir : TypedIrBuilder,
+  blk : @regalloc.BlockId,
+) -> Unit raise @regalloc.RegAllocError {
+  ir.inner.add_snapshot(blk, inst_idx, live)
+}
+
+///|
+/// Finalizes and returns the `@regalloc.Program` from the ambient `TypedIrBuilder`.
+pub fn build_program() using (ir : TypedIrBuilder) -> @regalloc.Program {
+  ir.inner.build()
+}
+
+// Compile-Time Bank-Checked Operand Constructors
+
+///|
+pub fn[B : RegBank] use_reg(v : TypedVReg[B]) -> @regalloc.Operand {
+  @regalloc.Operand::use_any(v.erased())
+}
+
+///|
+pub fn[B : RegBank] use_any_loc(v : TypedVReg[B]) -> @regalloc.Operand {
+  @regalloc.Operand::use_any_loc(v.erased())
+}
+
+///|
+/// Bank-checked fixed-register Use: `v` and `p` MUST belong to the exact same
+/// register bank `B` (cross-bank constraints fail to compile).
+pub fn[B : RegBank] use_fixed(
+  v : TypedVReg[B],
+  p : TypedPReg[B],
+) -> @regalloc.Operand {
+  @regalloc.Operand::use_fixed(v.erased(), p.erased())
+}
+
+///|
+pub fn[B : RegBank] def_reg(v : TypedVReg[B]) -> @regalloc.Operand {
+  @regalloc.Operand::def_any(v.erased())
+}
+
+///|
+pub fn[B : RegBank] def_any_loc(v : TypedVReg[B]) -> @regalloc.Operand {
+  @regalloc.Operand::def_any_loc(v.erased())
+}
+
+///|
+/// Bank-checked fixed-register Def: `v` and `p` MUST share bank `B`.
+pub fn[B : RegBank] def_fixed(
+  v : TypedVReg[B],
+  p : TypedPReg[B],
+) -> @regalloc.Operand {
+  @regalloc.Operand::def_fixed(v.erased(), p.erased())
+}
+
+///|
+pub fn[B : RegBank] def_reuse(
+  v : TypedVReg[B],
+  input_idx : Int32,
+) -> @regalloc.Operand {
+  @regalloc.Operand::def_reuse(v.erased(), input_idx)
+}
+
+///|
+pub fn[B : RegBank] early_def_reg(v : TypedVReg[B]) -> @regalloc.Operand {
+  @regalloc.Operand::early_def_any(v.erased())
+}
+
+///|
+/// Bank-checked fixed-register EarlyDef: `v` and `p` MUST share bank `B`.
+pub fn[B : RegBank] early_def_fixed(
+  v : TypedVReg[B],
+  p : TypedPReg[B],
+) -> @regalloc.Operand {
+  @regalloc.Operand::early_def_fixed(v.erased(), p.erased())
+}
+
+///|
+#graft.monomorph
+pub fn[B : RegBank] temp_reg() -> @regalloc.Operand {
+  let info : BankTag[B] = RegBank::bank_tag()
+  @regalloc.Temp(info.reg_class)
+}
+
+///|
+pub fn[B : RegBank] clobber_reg(p : TypedPReg[B]) -> @regalloc.Operand {
+  @regalloc.Clobber(p.erased())
+}
+
+///|
+/// Extracts the assigned physical register for operand `op_idx` of
+/// `block[inst_idx]` as a bank-typed `TypedPReg[B]`, raising `InvalidProgram`
+/// if the operand's register class does not match bank `B`.
+pub fn[B : RegBank] inst_typed_reg(
+  out : @regalloc.AllocOutput,
+  block : @regalloc.BlockId,
+  inst_idx : Int32,
+  op_idx : Int32,
+) -> TypedPReg[B] raise @regalloc.RegAllocError {
+  let p = out.inst_reg(block, inst_idx, op_idx)
+  let info : BankTag[B] = RegBank::bank_tag()
+  if p.class != info.reg_class {
+    raise @regalloc.InvalidProgram(
+      "bank mismatch at block \{block.id} inst \{inst_idx} op \{op_idx}: expected bank '\{info.name}'",
+    )
+  }
+  TypedPReg::new(p.index)
+}

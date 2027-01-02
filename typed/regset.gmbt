@@ -1,0 +1,842 @@
+///|
+/// Compile-time-capacity-validated register-bank bitsets (`RegSet[N]`) using
+/// Graft `const N : Int` generics, Match Types, `CompileError[...]`, opaque
+/// capacity-tagged storage, and thin-shell `#graft.monomorph` lowering.
+
+///|
+#doc(hidden)
+pub type ValidBankCapUpper[const N : Int] = match N > 256 {
+  true => CompileError["regalloc/typed: RegSet capacity N exceeds 256 registers, got ", N]
+  false => N
+}
+
+///|
+/// Validates a register bank's compile-time capacity `N` (`1 <= N <= 256`).
+pub type ValidBankCap[const N : Int] = match N <= 0 {
+  true => CompileError["regalloc/typed: RegSet capacity N must be > 0, got ", N]
+  false => ValidBankCapUpper[N]
+}
+
+///|
+#doc(hidden)
+pub type RegSetWordsUpper[const N : Int] = match N > 256 {
+  true => CompileError["regalloc/typed: RegSet capacity N exceeds 256 registers, got ", N]
+  false => (N + 63) / 64
+}
+
+///|
+/// Computes the exact number of 64-bit backing words needed for a bank of `N`
+/// registers at compile time (`ceil(N / 64)`), rejecting invalid capacities.
+pub type RegSetWords[const N : Int] = match N <= 0 {
+  true => CompileError["regalloc/typed: RegSet capacity N must be > 0, got ", N]
+  false => RegSetWordsUpper[N]
+}
+
+///|
+#doc(hidden)
+pub type FitsBankIdxUpper[const N : Int, const IDX : Int] = match IDX >= N {
+  true => CompileError["regalloc/typed: register index ", IDX, " out of bounds for bank capacity ", N]
+  false => IDX
+}
+
+///|
+#doc(hidden)
+pub type FitsBankIdx[const N : Int, const IDX : Int] = match IDX < 0 {
+  true => CompileError["regalloc/typed: register index must be >= 0, got ", IDX]
+  false => FitsBankIdxUpper[N, IDX]
+}
+
+///|
+#doc(hidden)
+pub type FitsBankCapUpper[const N : Int, const IDX : Int] = match N > 256 {
+  true => CompileError["regalloc/typed: RegSet capacity N exceeds 256 registers, got ", N]
+  false => FitsBankIdx[N, IDX]
+}
+
+///|
+/// Compile-time bounds check proving bank capacity `N` is valid (`1 <= N <= 256`)
+/// and register index `IDX` fits within a bank of capacity `N` (`0 <= IDX < N`).
+pub type FitsBank[const N : Int, const IDX : Int] = match N <= 0 {
+  true => CompileError["regalloc/typed: RegSet capacity N must be > 0, got ", N]
+  false => FitsBankCapUpper[N, IDX]
+}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H0 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H1 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H2 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H3 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H4 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H5 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H6 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H7 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H8 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct H9 {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct HA {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct HB {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct HC {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct HD {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct HE {}
+
+///|
+#doc(hidden)
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct HF {}
+
+///|
+#doc(hidden)
+pub type HexDigit[const D : Int] = match D {
+  0 => H0
+  1 => H1
+  2 => H2
+  3 => H3
+  4 => H4
+  5 => H5
+  6 => H6
+  7 => H7
+  8 => H8
+  9 => H9
+  10 => HA
+  11 => HB
+  12 => HC
+  13 => HD
+  14 => HE
+  _ => HF
+}
+
+///|
+/// Compact 2-nibble zero-sized capacity tag uniquely indexing any valid
+/// capacity `1 <= N <= 256` (`N - 1` in `0x00..=0xFF`) at the MoonBit type
+/// level so `RegSet[16]` and `RegSet[128]` are statically incompatible types.
+#doc(hidden)
+#derive(Eq, Hash, Debug)
+pub(all) struct CapHex[Hi, Lo] {
+  hi : Hi
+  lo : Lo
+}
+
+///|
+#doc(hidden)
+pub type CapTagOf[const N : Int] = match N > 0 {
+  true => CapHex[HexDigit[(N - 1) / 16], HexDigit[(N - 1) % 16]]
+  false => CompileError["regalloc/typed: capacity N must be > 0, got ", N]
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[const D : Int] hex_val() -> HexDigit[D] {
+  #inline match D {
+    0 => H0::{ }
+    1 => H1::{ }
+    2 => H2::{ }
+    3 => H3::{ }
+    4 => H4::{ }
+    5 => H5::{ }
+    6 => H6::{ }
+    7 => H7::{ }
+    8 => H8::{ }
+    9 => H9::{ }
+    10 => HA::{ }
+    11 => HB::{ }
+    12 => HC::{ }
+    13 => HD::{ }
+    14 => HE::{ }
+    15 => HF::{ }
+    _ => @graft.compile_error!("regalloc/typed: invalid hex capacity tag")
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[const N : Int] cap_tag() -> CapTagOf[N] {
+  CapHex::{
+    hi: hex_val[(N - 1) / 16](),
+    lo: hex_val[(N - 1) % 16](),
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[const N : Int] checked_cap() -> Int32 {
+  #inline match N <= 0 {
+    true =>
+      @graft.compile_error!("regalloc/typed: RegSet capacity N must be > 0")
+    false =>
+      #inline match N > 256 {
+        true =>
+          @graft.compile_error!(
+            "regalloc/typed: RegSet capacity N exceeds 256 registers",
+          )
+        false => @tuple.const_int[N]()
+      }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[const N : Int] checked_words() -> Int32 {
+  let cap = checked_cap[N]()
+  (cap + 63) / 64
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[const N : Int, const IDX : Int] checked_reg_idx() -> Int32 {
+  let _ = checked_cap[N]()
+  #inline match IDX < 0 {
+    true => @graft.compile_error!("regalloc/typed: register index must be >= 0")
+    false =>
+      #inline match IDX >= N {
+        true =>
+          @graft.compile_error!(
+            "regalloc/typed: register index out of bounds for bank capacity N",
+          )
+        false => @tuple.const_int[IDX]()
+      }
+  }
+}
+
+///|
+/// Opaque backing bitset storage for compile-time-capacity-indexed `RegSet[N]`.
+/// Private fields prevent external callers from forging invalid backing arrays
+/// or mutating bit words directly.
+#derive(Debug)
+struct RegSetData[Tag] {
+  cap : Int32
+  words : Array[UInt64]
+  tag : Tag
+}
+
+///|
+fn tail_mask(cap : Int32) -> UInt64 {
+  let rem = cap % 64
+  if rem == 0 {
+    0xFFFF_FFFF_FFFF_FFFFUL
+  } else {
+    (1UL << rem) - 1UL
+  }
+}
+
+///|
+fn words_for_cap(cap : Int32) -> Int32 {
+  if cap <= 0 {
+    0
+  } else {
+    (cap + 63) / 64
+  }
+}
+
+///|
+fn word_mask(wi : Int32, nwords : Int32, cap : Int32) -> UInt64 {
+  if wi == nwords - 1 {
+    tail_mask(cap)
+  } else {
+    0xFFFF_FFFF_FFFF_FFFFUL
+  }
+}
+
+///|
+fn masked_word(words : Array[UInt64], wi : Int32, cap : Int32) -> UInt64 {
+  let nwords = words_for_cap(cap)
+  if wi < 0 || wi >= nwords || wi >= words.length() {
+    0UL
+  } else {
+    words[wi] & word_mask(wi, nwords, cap)
+  }
+}
+
+///|
+fn normalize_words(words : Array[UInt64], cap : Int32) -> Array[UInt64] {
+  let nwords = words_for_cap(cap)
+  let out = Array::make(nwords, 0UL)
+  for i in 0..<nwords {
+    out[i] = masked_word(words, i, cap)
+  }
+  out
+}
+
+///|
+pub impl[Tag] Eq for RegSetData[Tag] with equal(self, other) {
+  if self.cap != other.cap {
+    return false
+  }
+  let nwords = words_for_cap(self.cap)
+  for i in 0..<nwords {
+    if masked_word(self.words, i, self.cap) !=
+      masked_word(other.words, i, other.cap) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+#doc(hidden)
+pub type RegSetUpper[const N : Int] = match N > 256 {
+  true => CompileError["regalloc/typed: RegSet capacity N exceeds 256 registers, got ", N]
+  false => RegSetData[CapTagOf[N]]
+}
+
+///|
+/// Fixed-capacity register-bank bitset parameterized by compile-time bank
+/// capacity `const N : Int` (`1 <= N <= 256`; invalid `N` fails at compile time
+/// and distinct capacities are statically incompatible types).
+pub type RegSet[const N : Int] = match N <= 0 {
+  true => CompileError["regalloc/typed: RegSet capacity N must be > 0, got ", N]
+  false => RegSetUpper[N]
+}
+
+// Shared Non-Monomorph Runtime Operations (Tail-Masked & Bounds-Safe)
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_capacity_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> Int32 {
+  ignore(s)
+  ignore(tag)
+  cap
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_word_count_rt(
+  s : RegSetData[Tag],
+  nwords : Int32,
+  tag : Tag,
+) -> Int32 {
+  ignore(s)
+  ignore(tag)
+  nwords
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_empty_rt(cap : Int32, tag : Tag) -> RegSetData[Tag] {
+  RegSetData::{ cap, words: Array::make(words_for_cap(cap), 0UL), tag, }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_full_rt(cap : Int32, tag : Tag) -> RegSetData[Tag] {
+  let nwords = words_for_cap(cap)
+  let words = Array::make(nwords, 0xFFFF_FFFF_FFFF_FFFFUL)
+  if nwords > 0 {
+    words[nwords - 1] = tail_mask(cap)
+  }
+  RegSetData::{ cap, words, tag, }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_set_unchecked_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  idx : Int32,
+  tag : Tag,
+) -> RegSetData[Tag] {
+  let next = normalize_words(s.words, cap)
+  let w = idx / 64
+  next[w] = next[w] | (1UL << (idx % 64))
+  RegSetData::{ cap, words: next, tag, }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_insert_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  reg : Int32,
+  tag : Tag,
+) -> RegSetData[Tag] raise @regalloc.RegAllocError {
+  if reg < 0 || reg >= cap {
+    raise @regalloc.InvalidProgram(
+      @fmt.format!("register {} out of bounds for RegSet[{}]", reg, cap),
+    )
+  }
+  regset_set_unchecked_rt(s, cap, reg, tag)
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_remove_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  reg : Int32,
+  tag : Tag,
+) -> RegSetData[Tag] raise @regalloc.RegAllocError {
+  if reg < 0 || reg >= cap {
+    raise @regalloc.InvalidProgram(
+      @fmt.format!("register {} out of bounds for RegSet[{}]", reg, cap),
+    )
+  }
+  let next = normalize_words(s.words, cap)
+  let w = reg / 64
+  next[w] = next[w] & (1UL << (reg % 64)).lnot()
+  RegSetData::{ cap, words: next, tag, }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_contains_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  reg : Int32,
+  tag : Tag,
+) -> Bool {
+  ignore(tag)
+  if reg < 0 || reg >= cap {
+    false
+  } else {
+    let w = reg / 64
+    (masked_word(s.words, w, cap) & (1UL << (reg % 64))) != 0UL
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_union_rt(
+  a : RegSetData[Tag],
+  b : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> RegSetData[Tag] {
+  let nwords = words_for_cap(cap)
+  let out = Array::make(nwords, 0UL)
+  for i in 0..<nwords {
+    out[i] = masked_word(a.words, i, cap) | masked_word(b.words, i, cap)
+  }
+  RegSetData::{ cap, words: out, tag, }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_intersect_rt(
+  a : RegSetData[Tag],
+  b : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> RegSetData[Tag] {
+  let nwords = words_for_cap(cap)
+  let out = Array::make(nwords, 0UL)
+  for i in 0..<nwords {
+    out[i] = masked_word(a.words, i, cap) & masked_word(b.words, i, cap)
+  }
+  RegSetData::{ cap, words: out, tag, }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_diff_rt(
+  a : RegSetData[Tag],
+  b : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> RegSetData[Tag] {
+  let nwords = words_for_cap(cap)
+  let out = Array::make(nwords, 0UL)
+  for i in 0..<nwords {
+    out[i] = masked_word(a.words, i, cap) & masked_word(b.words, i, cap).lnot()
+  }
+  RegSetData::{ cap, words: out, tag, }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_not_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> RegSetData[Tag] {
+  let nwords = words_for_cap(cap)
+  let out = Array::make(nwords, 0UL)
+  for i in 0..<nwords {
+    out[i] = masked_word(s.words, i, cap).lnot() & word_mask(i, nwords, cap)
+  }
+  RegSetData::{ cap, words: out, tag, }
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_is_subset_rt(
+  sub : RegSetData[Tag],
+  sup : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> Bool {
+  ignore(tag)
+  let nwords = words_for_cap(cap)
+  for i in 0..<nwords {
+    if (masked_word(sub.words, i, cap) &
+      masked_word(sup.words, i, cap).lnot()) !=
+      0UL {
+      return false
+    }
+  }
+  true
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_is_disjoint_rt(
+  a : RegSetData[Tag],
+  b : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> Bool {
+  ignore(tag)
+  let nwords = words_for_cap(cap)
+  for i in 0..<nwords {
+    if (masked_word(a.words, i, cap) & masked_word(b.words, i, cap)) != 0UL {
+      return false
+    }
+  }
+  true
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_count_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> Int32 {
+  ignore(tag)
+  let nwords = words_for_cap(cap)
+  let mut total = 0
+  for i in 0..<nwords {
+    total += masked_word(s.words, i, cap).popcnt()
+  }
+  total
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_first_set_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> Int32? {
+  ignore(tag)
+  let nwords = words_for_cap(cap)
+  for wi in 0..<nwords {
+    let w = masked_word(s.words, wi, cap)
+    if w != 0UL {
+      return Some(wi * 64 + w.ctz())
+    }
+  }
+  None
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_first_free_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> Int32? {
+  ignore(tag)
+  let nwords = words_for_cap(cap)
+  for wi in 0..<nwords {
+    let free = masked_word(s.words, wi, cap).lnot() & word_mask(wi, nwords, cap)
+    if free != 0UL {
+      return Some(wi * 64 + free.ctz())
+    }
+  }
+  None
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_to_array_rt(
+  s : RegSetData[Tag],
+  cap : Int32,
+  tag : Tag,
+) -> Array[Int32] {
+  ignore(tag)
+  let nwords = words_for_cap(cap)
+  let out : Array[Int32] = []
+  for wi in 0..<nwords {
+    let mut w = masked_word(s.words, wi, cap)
+    while w != 0UL {
+      out.push(wi * 64 + w.ctz())
+      w = w & (w - 1UL)
+    }
+  }
+  out
+}
+
+///|
+#doc(hidden)
+pub fn[Tag] regset_from_pregs_rt(
+  cap : Int32,
+  regs : Array[@regalloc.PReg],
+  tag : Tag,
+) -> RegSetData[Tag] raise @regalloc.RegAllocError {
+  let words = Array::make(words_for_cap(cap), 0UL)
+  for p in regs {
+    if p.index < 0 || p.index >= cap {
+      raise @regalloc.InvalidProgram(
+        @fmt.format!("PReg index {} exceeds RegSet[{}] capacity", p.index, cap),
+      )
+    }
+    let w = p.index / 64
+    words[w] = words[w] | (1UL << (p.index % 64))
+  }
+  RegSetData::{ cap, words, tag, }
+}
+
+// Thin-Shell `#graft.monomorph` Public API
+
+///|
+/// Returns the compile-time register bank capacity `N` as an `Int32` literal.
+#graft.monomorph
+pub fn[const N : Int] regset_capacity(s : RegSet[N]) -> Int32 {
+  regset_capacity_rt(s, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Returns the compile-time 64-bit word count `ceil(N / 64)`.
+#graft.monomorph
+pub fn[const N : Int] regset_word_count(s : RegSet[N]) -> Int32 {
+  regset_word_count_rt(s, checked_words[N](), cap_tag[N]())
+}
+
+///|
+/// Creates an empty `RegSet[N]` sized to `ceil(N / 64)` 64-bit words.
+#graft.monomorph
+pub fn[const N : Int] regset_empty() -> RegSet[N] {
+  regset_empty_rt(checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Creates a full `RegSet[N]` with every register `0..<N` set and tail padding
+/// bits strictly masked to zero.
+#graft.monomorph
+pub fn[const N : Int] regset_full() -> RegSet[N] {
+  regset_full_rt(checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Inserts compile-time-checked register index `IDX` (`0 <= IDX < N`) into `s`.
+#graft.monomorph
+pub fn[const N : Int, const IDX : Int] regset_with_const(
+  s : RegSet[N],
+) -> RegSet[N] {
+  regset_set_unchecked_rt(
+    s,
+    checked_cap[N](),
+    checked_reg_idx[N, IDX](),
+    cap_tag[N](),
+  )
+}
+
+///|
+/// Tests membership of compile-time-checked register index `IDX` in `s`.
+#graft.monomorph
+pub fn[const N : Int, const IDX : Int] regset_contains_const(
+  s : RegSet[N],
+) -> Bool {
+  regset_contains_rt(
+    s,
+    checked_cap[N](),
+    checked_reg_idx[N, IDX](),
+    cap_tag[N](),
+  )
+}
+
+///|
+/// Inserts runtime register index `reg` into `s`, raising `InvalidProgram` if
+/// `reg < 0 || reg >= N`.
+#graft.monomorph
+pub fn[const N : Int] regset_insert(
+  s : RegSet[N],
+  reg : Int32,
+) -> RegSet[N] raise @regalloc.RegAllocError {
+  regset_insert_rt(s, checked_cap[N](), reg, cap_tag[N]())
+}
+
+///|
+/// Removes runtime register index `reg` from `s`, raising `InvalidProgram` if
+/// `reg < 0 || reg >= N`.
+#graft.monomorph
+pub fn[const N : Int] regset_remove(
+  s : RegSet[N],
+  reg : Int32,
+) -> RegSet[N] raise @regalloc.RegAllocError {
+  regset_remove_rt(s, checked_cap[N](), reg, cap_tag[N]())
+}
+
+///|
+/// Tests whether `reg` is a member of `s` (returns `false` when out of range).
+#graft.monomorph
+pub fn[const N : Int] regset_contains(s : RegSet[N], reg : Int32) -> Bool {
+  regset_contains_rt(s, checked_cap[N](), reg, cap_tag[N]())
+}
+
+///|
+/// Bitwise union `a | b` over two register sets sharing compile-time capacity `N`.
+#graft.monomorph
+pub fn[const N : Int] regset_union(a : RegSet[N], b : RegSet[N]) -> RegSet[N] {
+  regset_union_rt(a, b, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Bitwise intersection `a & b` over two register sets sharing capacity `N`.
+#graft.monomorph
+pub fn[const N : Int] regset_intersect(
+  a : RegSet[N],
+  b : RegSet[N],
+) -> RegSet[N] {
+  regset_intersect_rt(a, b, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Bitwise set difference `a \ b` (`a & ~b`) over capacity `N`.
+#graft.monomorph
+pub fn[const N : Int] regset_diff(a : RegSet[N], b : RegSet[N]) -> RegSet[N] {
+  regset_diff_rt(a, b, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Bitwise complement `~s` masked strictly to `0..<N`.
+#graft.monomorph
+pub fn[const N : Int] regset_not(s : RegSet[N]) -> RegSet[N] {
+  regset_not_rt(s, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Returns true iff every bit set in `sub` is also set in `sup`.
+#graft.monomorph
+pub fn[const N : Int] regset_is_subset(
+  sub : RegSet[N],
+  sup : RegSet[N],
+) -> Bool {
+  regset_is_subset_rt(sub, sup, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Returns true iff `a` and `b` share no set register bits.
+#graft.monomorph
+pub fn[const N : Int] regset_is_disjoint(a : RegSet[N], b : RegSet[N]) -> Bool {
+  regset_is_disjoint_rt(a, b, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Counts the number of set registers in `s`.
+#graft.monomorph
+pub fn[const N : Int] regset_count(s : RegSet[N]) -> Int32 {
+  regset_count_rt(s, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Returns the lowest set register index in `s`, or `None` if empty.
+#graft.monomorph
+pub fn[const N : Int] regset_first_set(s : RegSet[N]) -> Int32? {
+  regset_first_set_rt(s, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Returns the lowest free (unset) register index in `0..<N`, or `None` if full.
+#graft.monomorph
+pub fn[const N : Int] regset_first_free(s : RegSet[N]) -> Int32? {
+  regset_first_free_rt(s, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Materializes all set register indices in ascending order.
+#graft.monomorph
+pub fn[const N : Int] regset_to_array(s : RegSet[N]) -> Array[Int32] {
+  regset_to_array_rt(s, checked_cap[N](), cap_tag[N]())
+}
+
+///|
+/// Builds a `RegSet[N]` from physical register handles, validating that every
+/// register index fits within compile-time bank capacity `N`.
+#graft.monomorph
+pub fn[const N : Int] regset_from_pregs(
+  regs : Array[@regalloc.PReg],
+) -> RegSet[N] raise @regalloc.RegAllocError {
+  regset_from_pregs_rt(checked_cap[N](), regs, cap_tag[N]())
+}

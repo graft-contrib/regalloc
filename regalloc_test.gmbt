@@ -1,0 +1,1342 @@
+///|
+type BankPoolCounts = #(
+  caller_int : Int32,
+  callee_int : Int32,
+  caller_fp : Int32,
+  callee_fp : Int32,
+)
+
+///|
+fn make_env_from(counts : BankPoolCounts) -> @regalloc.MachineEnv {
+  let #(caller_int~, callee_int~, caller_fp~, callee_fp~) = counts
+  let int_cls : @regalloc.RegClass = .Int
+  let fp_cls : @regalloc.RegClass = .Float
+  let pref_i : Array[@regalloc.PReg] = []
+  let non_pref_i : Array[@regalloc.PReg] = []
+  for i in 0..<caller_int {
+    pref_i.push(@regalloc.PReg::new(int_cls, i))
+  }
+  for i in 0..<callee_int {
+    non_pref_i.push(@regalloc.PReg::new(int_cls, caller_int + i))
+  }
+  let pref_f : Array[@regalloc.PReg] = []
+  let non_pref_f : Array[@regalloc.PReg] = []
+  for i in 0..<caller_fp {
+    pref_f.push(@regalloc.PReg::new(fp_cls, i))
+  }
+  for i in 0..<callee_fp {
+    non_pref_f.push(@regalloc.PReg::new(fp_cls, caller_fp + i))
+  }
+  @regalloc.MachineEnv::new(
+    preferred_int=pref_i,
+    non_preferred_int=non_pref_i,
+    preferred_float=pref_f,
+    non_preferred_float=non_pref_f,
+    caller_saved_int=pref_i,
+    caller_saved_float=pref_f,
+    scratch_int=@regalloc.PReg::new(int_cls, 30),
+    scratch_float=@regalloc.PReg::new(fp_cls, 31),
+  )
+}
+
+///|
+fn make_env(
+  n_caller_int : Int32,
+  n_callee_int : Int32,
+  n_caller_fp : Int32,
+  n_callee_fp : Int32,
+) -> @regalloc.MachineEnv {
+  #(
+    caller_int = n_caller_int,
+    callee_int = n_callee_int,
+    caller_fp = n_caller_fp,
+    callee_fp = n_callee_fp,
+  )
+    |> make_env_from
+}
+
+///|
+fn rejects_invalid(prog : @regalloc.Program) using (
+  env : @regalloc.MachineEnv,
+) -> Bool {
+  try {
+    ignore(prog |> @regalloc.allocate(env))
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+}
+
+///|
+fn simulate_moves(
+  edits : Array[@regalloc.Edit],
+  init : Array[#(loc : @regalloc.Allocation, val : Int32)],
+) -> Map[@regalloc.Allocation, Int32] {
+  let state : Map[@regalloc.Allocation, Int32] = Map([])
+  for entry in init {
+    state[entry.loc] = entry.val
+  }
+  for ed in edits {
+    match ed {
+      @regalloc.Move(src, dst) => state[dst] = state.get(src).unwrap()
+    }
+  }
+  state
+}
+
+///|
+test "parallel move resolves 2-cycle and 3-cycle permutations" {
+  let r0 = @regalloc.Reg(@regalloc.PReg::int(0))
+  let r1 = @regalloc.Reg(@regalloc.PReg::int(1))
+  let r2 = @regalloc.Reg(@regalloc.PReg::int(2))
+  let sc_i = @regalloc.PReg::int(16)
+  let sc_f = @regalloc.PReg::float(31)
+  let regs = @regalloc.resolve_parallel_moves(
+    [(r1, r0), (r2, r1), (r0, r2)],
+    sc_i,
+    sc_f,
+  )
+    |> simulate_moves(
+      [#(loc = r0, val = 100), #(loc = r1, val = 200), #(loc = r2, val = 300)],
+    )
+  assert_eq(regs.get(r0), Some(200))
+  assert_eq(regs.get(r1), Some(300))
+  assert_eq(regs.get(r2), Some(100))
+}
+
+///|
+test "parallel move resolves pure Stack 2-cycle and 3-cycle without clobbering scratch" {
+  let int_cls : @regalloc.RegClass = .Int
+  let s0 = @regalloc.Stack(@regalloc.SpillSlot::new(0, int_cls))
+  let s1 = @regalloc.Stack(@regalloc.SpillSlot::new(1, int_cls))
+  let s2 = @regalloc.Stack(@regalloc.SpillSlot::new(2, int_cls))
+  let sc_i = @regalloc.PReg::int(30)
+  let sc_f = @regalloc.PReg::float(31)
+  let st2 = @regalloc.resolve_parallel_moves([(s0, s1), (s1, s0)], sc_i, sc_f)
+    |> simulate_moves([#(loc = s0, val = 11), #(loc = s1, val = 22)])
+  assert_eq(st2.get(s0), Some(22))
+  assert_eq(st2.get(s1), Some(11))
+  let st3 = @regalloc.resolve_parallel_moves(
+    [(s0, s1), (s1, s2), (s2, s0)],
+    sc_i,
+    sc_f,
+  )
+    |> simulate_moves(
+      [#(loc = s0, val = 100), #(loc = s1, val = 200), #(loc = s2, val = 300)],
+    )
+  assert_eq(st3.get(s0), Some(300))
+  assert_eq(st3.get(s1), Some(100))
+  assert_eq(st3.get(s2), Some(200))
+}
+
+///|
+test "parallel move resolves mixed Reg+Stack cycle without clobbering scratch" {
+  let r0 = @regalloc.Reg(@regalloc.PReg::new(@regalloc.Int, 0))
+  let s0 = @regalloc.Stack(@regalloc.SpillSlot::new(0, @regalloc.Int))
+  let s1 = @regalloc.Stack(@regalloc.SpillSlot::new(1, @regalloc.Int))
+  let sc_i = @regalloc.PReg::new(@regalloc.Int, 30)
+  let sc_f = @regalloc.PReg::new(@regalloc.Float, 31)
+  let moves = [(s0, s1), (s1, r0), (r0, s0)]
+  let edits = @regalloc.resolve_parallel_moves_checked(moves, sc_i, sc_f)
+  let st : Map[@regalloc.Allocation, Int32] = Map([])
+  st[s0] = 10
+  st[s1] = 20
+  st[r0] = 30
+  for ed in edits {
+    match ed {
+      @regalloc.Move(src, dst) => {
+        assert_false(src is @regalloc.Stack(_) && dst is @regalloc.Stack(_))
+        st[dst] = st.get(src).unwrap()
+      }
+    }
+  }
+  assert_eq(st.get(s1), Some(10))
+  assert_eq(st.get(r0), Some(20))
+  assert_eq(st.get(s0), Some(30))
+}
+
+///|
+test "250 randomized mixed Reg/Stack parallel move permutations preserve semantics" {
+  let sc_i = @regalloc.PReg::new(@regalloc.Int, 30)
+  let sc_f = @regalloc.PReg::new(@regalloc.Float, 31)
+  for seed in 0..<250 {
+    let mut state : UInt64 = (seed.to_int64() + 101L).reinterpret_as_uint64() *
+      0x9E37_79B9_7F4A_7C15UL
+    let next_u64 = fn() -> UInt64 {
+      state += 0x9E37_79B9_7F4A_7C15UL
+      let mut z = state
+      z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9UL
+      z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBUL
+      z ^ (z >> 31)
+    }
+    let next_r = fn(n : Int32) -> Int32 {
+      (next_u64() % n.to_int64().reinterpret_as_uint64()).to_int()
+    }
+    let locs : Array[@regalloc.Allocation] = []
+    let n_reg = 2 + next_r(3)
+    let n_stk = 2 + next_r(4)
+    let cls = if seed % 4 == 0 { @regalloc.Float } else { @regalloc.Int }
+    for r in 0..<n_reg {
+      locs.push(@regalloc.Reg(@regalloc.PReg::new(cls, r)))
+    }
+    for s in 0..<n_stk {
+      locs.push(@regalloc.Stack(@regalloc.SpillSlot::new(s, cls)))
+    }
+    let init_vals : Map[@regalloc.Allocation, Int32] = Map([])
+    let sim : Map[@regalloc.Allocation, Int32] = Map([])
+    for i in 0..<locs.length() {
+      let val = 1000 + i
+      init_vals[locs[i]] = val
+      sim[locs[i]] = val
+    }
+    let moves : Array[(@regalloc.Allocation, @regalloc.Allocation)] = []
+    for d in 0..<locs.length() {
+      if next_r(5) != 0 {
+        let s = next_r(locs.length())
+        moves.push((locs[s], locs[d]))
+      }
+    }
+    let edits = @regalloc.resolve_parallel_moves_checked(moves, sc_i, sc_f)
+    for ed in edits {
+      match ed {
+        @regalloc.Move(src, dst) => {
+          assert_false(src is @regalloc.Stack(_) && dst is @regalloc.Stack(_))
+          assert_eq(src.class(), dst.class())
+          sim[dst] = sim.get(src).unwrap()
+        }
+      }
+    }
+    for m in moves {
+      assert_eq(sim.get(m.1), init_vals.get(m.0))
+    }
+  }
+}
+
+///|
+test "Belady furthest-next-use keeps hot variable in register over cold variable" {
+  let env = make_env(2, 0, 0, 0)
+  let b = @regalloc.ProgramBuilder::new()
+  let bb = b.new_block()
+  let v0 = b.new_int()
+  let v1 = b.new_int()
+  let v2 = b.new_int()
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(v0)])
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(v1)])
+  let _ = b.emit(
+    bb,
+    [@regalloc.Operand::use_any(v1), @regalloc.Operand::def_any(v2)],
+  )
+  let _ = b.emit(
+    bb,
+    [@regalloc.Operand::use_any(v1), @regalloc.Operand::use_any(v2)],
+  )
+  let _ = b.emit(bb, [@regalloc.Operand::use_any(v1)])
+  let _ = b.emit(
+    bb,
+    [@regalloc.Operand::use_any(v0), @regalloc.Operand::use_any(v1)],
+  )
+  let out = @regalloc.allocate_and_verify(b.build(), env)
+  assert_true(out.home_of(v0) is Some(@regalloc.Stack(_)))
+  assert_true(out.home_of(v1) is Some(@regalloc.Reg(_)))
+}
+
+///|
+test "validate_program rejects illegal constraints and scratch in MachineEnv" {
+  given env : @regalloc.MachineEnv = make_env(2, 1, 0, 0)
+  env.validate()
+  let r0 = @regalloc.PReg::int(0)
+  let r_sc = env.scratch_int
+
+  // Conflicting FixedReg uses.
+  let b1 = @regalloc.ProgramBuilder::new()
+  let bb1 = b1.new_block()
+  let x0 = b1.new_int()
+  let x1 = b1.new_int()
+  let _ = b1.emit(bb1, [@regalloc.Operand::def_any(x0)])
+  let _ = b1.emit(bb1, [@regalloc.Operand::def_any(x1)])
+  let _ = b1.emit(
+    bb1,
+    [
+      @regalloc.Operand::use_fixed(x0, r0),
+      @regalloc.Operand::use_fixed(x1, r0),
+    ],
+  )
+  assert_true(b1.build() |> rejects_invalid)
+
+  // EarlyDef FixedReg colliding with Use FixedReg.
+  let b2 = @regalloc.ProgramBuilder::new()
+  let bb2 = b2.new_block()
+  let y0 = b2.new_int()
+  let y1 = b2.new_int()
+  let _ = b2.emit(bb2, [@regalloc.Operand::def_any(y0)])
+  let _ = b2.emit(
+    bb2,
+    [
+      @regalloc.Operand::use_fixed(y0, r0),
+      @regalloc.Operand::early_def_fixed(y1, r0),
+    ],
+  )
+  assert_true(b2.build() |> rejects_invalid)
+
+  // Scratch register used in MachineEnv pool.
+  let bad_env = @regalloc.MachineEnv::new(
+    preferred_int=[r_sc],
+    non_preferred_int=[],
+    preferred_float=[],
+    non_preferred_float=[],
+    caller_saved_int=[r_sc],
+    caller_saved_float=[],
+    scratch_int=r_sc,
+    scratch_float=@regalloc.PReg::float(31),
+  )
+  let b3 = @regalloc.ProgramBuilder::new()
+  let bb3 = b3.new_block()
+  let z0 = b3.new_int()
+  let _ = b3.emit(bb3, [@regalloc.Operand::def_any(z0)])
+  assert_true(rejects_invalid(b3.build(), using env = bad_env))
+  assert_true(
+    @regalloc.RegAllocError::InvalidProgram("boom").to_string().contains(
+      "boom",
+    ),
+  )
+  assert_true(@regalloc.Reg(r0).is_reg())
+}
+
+///|
+test "x86-64 empty callee-saved float bank keeps hot loop float in XMM register" {
+  let env = make_env(3, 2, 4, 0)
+  assert_eq(env.total_int_regs(), 5)
+  assert_eq(env.total_float_regs(), 4)
+  assert_eq(env.callee_saved_int().length(), 2)
+  assert_eq(env.callee_saved_float().length(), 0)
+
+  let b = @regalloc.ProgramBuilder::new()
+  let entry = b.new_block()
+  let hdr = b.new_block()
+  let f0 = b.new_float()
+  let f1 = b.new_float()
+  let f_phi = b.add_block_param(hdr, @regalloc.Float)
+  let f_mid = b.new_float()
+  let f_tmp = b.new_float()
+  let f_next = b.new_float()
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(f0)])
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(f1)])
+  b.branch(entry, hdr, args=[f0])
+  let _ = b.emit(
+    hdr,
+    [
+      @regalloc.Operand::use_any(f_phi),
+      @regalloc.Operand::use_any(f1),
+      @regalloc.Operand::def_any(f_mid),
+    ],
+  )
+  let _ = b.emit(
+    hdr,
+    [@regalloc.Operand::use_any(f_phi), @regalloc.Operand::def_any(f_tmp)],
+    is_call=true,
+  )
+  let _ = b.emit(
+    hdr,
+    [
+      @regalloc.Operand::use_any(f_phi),
+      @regalloc.Operand::use_any(f_mid),
+      @regalloc.Operand::use_any(f_tmp),
+      @regalloc.Operand::use_any(f1),
+      @regalloc.Operand::def_any(f_next),
+    ],
+  )
+  b.branch(hdr, hdr, args=[f_next])
+  let prog = b.build()
+  let out = @regalloc.allocate_and_verify(prog, env)
+  assert_true(out.home_of(f_phi) is Some(@regalloc.Reg(_)))
+  assert_eq(out.total_spills(), out.num_int_spills + out.num_float_spills)
+  assert_true(out.inst_reg(entry, 0, 0).class is @regalloc.Float)
+  assert_true(out.stats().to_string().contains("AllocStats("))
+  assert_true(@regalloc.format_program(prog).contains("program"))
+  assert_true(@regalloc.format_alloc(prog, out).contains("alloc"))
+}
+
+///|
+test "CFG diamond shares spill slots and ignores calls in disjoint branch" {
+  // Block 0 (entry): defines v0 (long-lived in branch 1), v1 (long-lived in branch 2)
+  // Branch 1: calls (clobbers caller-saved), uses v0 -> v2
+  // Branch 2: no call, uses v1 -> v3
+  // Block 3 (merge, param v4): uses v4
+  // v0 is live only across branch 1 (contains call) -> callee-saved preferred.
+  // v1 is not live during branch 1 (hole) -> caller-saved allowed.
+  let env = make_env(2, 2, 0, 0)
+  let v = fn(id : Int32) { @regalloc.VReg::new(id, @regalloc.Int) }
+  let prog = @regalloc.Program::new(
+    num_vregs=5,
+    vreg_classes=Array::make(5, @regalloc.Int),
+    blocks=[
+      @regalloc.Block::new(
+        insts=[
+          @regalloc.Inst::new([@regalloc.Def(v(0), @regalloc.AnyReg)]),
+          @regalloc.Inst::new([@regalloc.Def(v(1), @regalloc.AnyReg)]),
+        ],
+        succs=[
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(1)),
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(2)),
+        ],
+      ),
+      @regalloc.Block::new(
+        insts=[
+          @regalloc.Inst::new([], is_call=true),
+          @regalloc.Inst::new(
+            [
+              @regalloc.Use(v(0), @regalloc.AnyReg),
+              @regalloc.Def(v(2), @regalloc.AnyReg),
+            ],
+          ),
+        ],
+        succs=[
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(3), args=[v(2)]),
+        ],
+      ),
+      @regalloc.Block::new(
+        insts=[
+          @regalloc.Inst::new(
+            [
+              @regalloc.Use(v(1), @regalloc.AnyReg),
+              @regalloc.Def(v(3), @regalloc.AnyReg),
+            ],
+          ),
+        ],
+        succs=[
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(3), args=[v(3)]),
+        ],
+      ),
+      @regalloc.Block::new(
+        params=[v(4)],
+        insts=[@regalloc.Inst::new([@regalloc.Use(v(4), @regalloc.AnyReg)])],
+      ),
+    ],
+  )
+  let out = @regalloc.allocate(prog, env)
+  @regalloc.verify(prog, env, out)
+  // v0 crosses call in branch 1 -> callee-saved.
+  assert_true(
+    out.home_locs[0] is Some(@regalloc.Reg(p)) &&
+      !env.caller_saved_int.contains(p),
+  )
+  // v1 has a lifetime hole over branch 1's call -> can stay in caller-saved.
+  assert_true(
+    out.home_locs[1] is Some(@regalloc.Reg(p)) &&
+      env.caller_saved_int.contains(p),
+  )
+}
+
+///|
+test "CFG nested loop with swap cycle, calls, and snapshots passes verify" {
+  // b0 (entry): define inv=v0, init_i=v1, init_j=v2 -> b1(v1, v2)
+  // b1 (outer header, params v3, v4): -> b2(v3, v4)
+  // b2 (inner header, params v5, v6): swap cycle (v5, v6) -> (v6, v5) + call + snapshot
+  //   -> b2(v8, v7) or -> b3(v7, v8)
+  // b3 (outer latch): -> b1(v8, v7) or -> b4(v7, v8)
+  // b4 (exit, params v9, v10): use v0, v9, v10
+  let env = make_env(2, 2, 1, 1)
+  let v = fn(id : Int32) { @regalloc.VReg::new(id, @regalloc.Int) }
+  let prog = @regalloc.Program::new(
+    num_vregs=11,
+    vreg_classes=Array::make(11, @regalloc.Int),
+    blocks=[
+      @regalloc.Block::new(
+        insts=[
+          @regalloc.Inst::new([@regalloc.Def(v(0), @regalloc.AnyReg)]),
+          @regalloc.Inst::new([@regalloc.Def(v(1), @regalloc.AnyReg)]),
+          @regalloc.Inst::new([@regalloc.Def(v(2), @regalloc.AnyReg)]),
+        ],
+        succs=[
+          @regalloc.BranchTarget::new(
+            @regalloc.BlockId::new(1),
+            args=[v(1), v(2)],
+          ),
+        ],
+      ),
+      @regalloc.Block::new(
+        params=[v(3), v(4)],
+        insts=[@regalloc.Inst::new([@regalloc.Use(v(0), @regalloc.AnyReg)])],
+        succs=[
+          @regalloc.BranchTarget::new(
+            @regalloc.BlockId::new(2),
+            args=[v(3), v(4)],
+          ),
+        ],
+      ),
+      @regalloc.Block::new(
+        params=[v(5), v(6)],
+        insts=[
+          @regalloc.Inst::new(
+            [
+              @regalloc.Use(v(5), @regalloc.AnyReg),
+              @regalloc.Def(v(7), @regalloc.AnyReg),
+            ],
+            is_call=true,
+          ),
+          @regalloc.Inst::new(
+            [
+              @regalloc.Use(v(6), @regalloc.AnyReg),
+              @regalloc.Use(v(0), @regalloc.AnyReg),
+              @regalloc.Def(v(8), @regalloc.AnyReg),
+            ],
+          ),
+        ],
+        succs=[
+          @regalloc.BranchTarget::new(
+            @regalloc.BlockId::new(2),
+            args=[v(8), v(7)],
+          ),
+          @regalloc.BranchTarget::new(
+            @regalloc.BlockId::new(3),
+            args=[v(7), v(8)],
+          ),
+        ],
+      ),
+      @regalloc.Block::new(
+        params=[v(9), v(10)],
+        insts=[@regalloc.Inst::new([@regalloc.Use(v(9), @regalloc.AnyReg)])],
+        succs=[
+          @regalloc.BranchTarget::new(
+            @regalloc.BlockId::new(1),
+            args=[v(10), v(9)],
+          ),
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(4)),
+        ],
+      ),
+      @regalloc.Block::new(
+        insts=[@regalloc.Inst::new([@regalloc.Use(v(0), @regalloc.AnyReg)])],
+      ),
+    ],
+    snapshots=[
+      (
+        @regalloc.BlockId::new(2),
+        @regalloc.SnapshotReq::new(1, [v(0), v(5), v(6), v(7)]),
+      ),
+    ],
+  )
+  let out = @regalloc.allocate(prog, env)
+  @regalloc.verify(prog, env, out)
+  // v0 crosses call inside inner loop -> callee-saved.
+  assert_true(
+    out.home_locs[0] is Some(@regalloc.Reg(p)) &&
+      !env.caller_saved_int.contains(p),
+  )
+}
+
+///|
+test "CFG disjoint branches pack spills into shared slots" {
+  // Tiny 2-reg machine: branch 1 spills 4 vregs, branch 2 spills 4 vregs.
+  // With hole-aware spill packing, total slots must be strictly less than 8.
+  let env = make_env(2, 0, 0, 0)
+  let v = fn(id : Int32) { @regalloc.VReg::new(id, @regalloc.Int) }
+  let prog = @regalloc.Program::new(
+    num_vregs=8,
+    vreg_classes=Array::make(8, @regalloc.Int),
+    blocks=[
+      @regalloc.Block::new(
+        insts=[],
+        succs=[
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(1)),
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(2)),
+        ],
+      ),
+      @regalloc.Block::new(
+        insts=[
+          @regalloc.Inst::new([@regalloc.Def(v(0), @regalloc.AnyReg)]),
+          @regalloc.Inst::new([@regalloc.Def(v(1), @regalloc.AnyReg)]),
+          @regalloc.Inst::new([@regalloc.Def(v(2), @regalloc.AnyReg)]),
+          @regalloc.Inst::new([@regalloc.Def(v(3), @regalloc.AnyReg)]),
+          @regalloc.Inst::new(
+            [
+              @regalloc.Use(v(0), @regalloc.AnyReg),
+              @regalloc.Use(v(1), @regalloc.AnyReg),
+            ],
+          ),
+          @regalloc.Inst::new(
+            [
+              @regalloc.Use(v(2), @regalloc.AnyReg),
+              @regalloc.Use(v(3), @regalloc.AnyReg),
+            ],
+          ),
+        ],
+      ),
+      @regalloc.Block::new(
+        insts=[
+          @regalloc.Inst::new([@regalloc.Def(v(4), @regalloc.AnyReg)]),
+          @regalloc.Inst::new([@regalloc.Def(v(5), @regalloc.AnyReg)]),
+          @regalloc.Inst::new([@regalloc.Def(v(6), @regalloc.AnyReg)]),
+          @regalloc.Inst::new([@regalloc.Def(v(7), @regalloc.AnyReg)]),
+          @regalloc.Inst::new(
+            [
+              @regalloc.Use(v(4), @regalloc.AnyReg),
+              @regalloc.Use(v(5), @regalloc.AnyReg),
+            ],
+          ),
+          @regalloc.Inst::new(
+            [
+              @regalloc.Use(v(6), @regalloc.AnyReg),
+              @regalloc.Use(v(7), @regalloc.AnyReg),
+            ],
+          ),
+        ],
+      ),
+    ],
+  )
+  let out = @regalloc.allocate(prog, env)
+  @regalloc.verify(prog, env, out)
+  assert_true(out.num_int_spills <= 3)
+}
+
+///|
+test "CFG 300 deterministic randomized multi-block programs pass verify" {
+  for seed in 0..<300 {
+    let mut state : UInt64 = (seed.to_int64() + 17L).reinterpret_as_uint64() *
+      0x9E37_79B9_7F4A_7C15UL
+    let next_u64 = fn() -> UInt64 {
+      state += 0x9E37_79B9_7F4A_7C15UL
+      let mut z = state
+      z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9UL
+      z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBUL
+      z ^ (z >> 31)
+    }
+    let next_r = fn(n : Int32) -> Int32 {
+      if n <= 1 {
+        0
+      } else {
+        (next_u64() % n.to_int64().reinterpret_as_uint64()).to_int()
+      }
+    }
+
+    let n_ci = 2 + next_r(2)
+    let n_si = 1 + next_r(2)
+    let n_cf = 1 + next_r(2)
+    let n_sf = 1 + next_r(2)
+    let env = make_env(n_ci, n_si, n_cf, n_sf)
+
+    let nb = 4 + next_r(4) // 4..7 blocks
+    let classes : Array[@regalloc.RegClass] = []
+    let remat_vregs : Array[@regalloc.VReg] = []
+    let mk_v = fn(c : @regalloc.RegClass) -> @regalloc.VReg {
+      let id = classes.length()
+      classes.push(c)
+      @regalloc.VReg::new(id, c)
+    }
+
+    let block_params : Array[Array[@regalloc.VReg]] = []
+    let block_defs_i : Array[Array[@regalloc.VReg]] = []
+    let block_defs_f : Array[Array[@regalloc.VReg]] = []
+    let entry_defs_i : Array[@regalloc.VReg] = []
+    let entry_defs_f : Array[@regalloc.VReg] = []
+
+    // Pre-assign block params (entry block has no params).
+    for b in 0..<nb {
+      let params : Array[@regalloc.VReg] = []
+      if b > 0 {
+        let np = next_r(4)
+        for _ in 0..<np {
+          let c = if next_r(3) != 0 { @regalloc.Int } else { @regalloc.Float }
+          params.push(mk_v(c))
+        }
+      }
+      block_params.push(params)
+      block_defs_i.push([])
+      block_defs_f.push([])
+    }
+
+    // Build entry defs first so every block can dominate-reference them.
+    let entry_insts : Array[@regalloc.Inst] = []
+    let n_entry = 3 + next_r(4)
+    for k in 0..<n_entry {
+      let c = if k < 2 {
+        @regalloc.Int
+      } else if k == 2 {
+        @regalloc.Float
+      } else if next_r(2) == 0 { @regalloc.Int } else { @regalloc.Float }
+      let dst = mk_v(c)
+      if next_r(4) == 0 {
+        remat_vregs.push(dst)
+      }
+      entry_insts.push(
+        @regalloc.Inst::new([@regalloc.Def(dst, @regalloc.AnyReg)]),
+      )
+      match c {
+        @regalloc.Int => {
+          entry_defs_i.push(dst)
+          block_defs_i[0].push(dst)
+        }
+        @regalloc.Float | @regalloc.Vector => {
+          entry_defs_f.push(dst)
+          block_defs_f[0].push(dst)
+        }
+      }
+    }
+
+    let blocks_insts : Array[Array[@regalloc.Inst]] = [entry_insts]
+    let snapshots : Array[(@regalloc.BlockId, @regalloc.SnapshotReq)] = []
+
+    for b in 1..<nb {
+      let pool_i : Array[@regalloc.VReg] = []
+      let pool_f : Array[@regalloc.VReg] = []
+      for v in entry_defs_i {
+        pool_i.push(v)
+      }
+      for v in entry_defs_f {
+        pool_f.push(v)
+      }
+      for p in block_params[b] {
+        match p.class {
+          @regalloc.Int => pool_i.push(p)
+          @regalloc.Float | @regalloc.Vector => pool_f.push(p)
+        }
+      }
+
+      let insts : Array[@regalloc.Inst] = []
+      let ni = 2 + next_r(6)
+      for ii in 0..<ni {
+        if next_r(3) == 0 {
+          let live : Array[@regalloc.VReg] = []
+          let ui = pool_i[next_r(pool_i.length())]
+          live.push(ui)
+          if next_r(2) == 0 {
+            let uf = pool_f[next_r(pool_f.length())]
+            live.push(uf)
+          }
+          snapshots.push(
+            (@regalloc.BlockId::new(b), @regalloc.SnapshotReq::new(ii, live)),
+          )
+        }
+        let kind = next_r(5)
+        let c = if next_r(3) != 0 { @regalloc.Int } else { @regalloc.Float }
+        let pool = match c {
+          @regalloc.Int => pool_i
+          @regalloc.Float | @regalloc.Vector => pool_f
+        }
+        let ops : Array[@regalloc.Operand] = []
+        let mut is_call = false
+        match kind {
+          0 => {
+            let u0 = pool[next_r(pool.length())]
+            let u1 = pool[next_r(pool.length())]
+            let dst = mk_v(c)
+            ops.push(@regalloc.Use(u0, @regalloc.AnyReg))
+            ops.push(@regalloc.Use(u1, @regalloc.AnyReg))
+            ops.push(@regalloc.Def(dst, @regalloc.ReuseInput(0)))
+            pool.push(dst)
+          }
+          1 => {
+            let u0 = pool[next_r(pool.length())]
+            let dst = mk_v(c)
+            ops.push(@regalloc.Use(u0, @regalloc.AnyReg))
+            ops.push(@regalloc.EarlyDef(dst, @regalloc.AnyReg))
+            pool.push(dst)
+          }
+          2 => {
+            is_call = true
+            let p0 = @regalloc.PReg::new(c, 0)
+            let u0 = pool[next_r(pool.length())]
+            let dst = mk_v(c)
+            ops.push(@regalloc.Use(u0, @regalloc.FixedReg(p0)))
+            ops.push(@regalloc.Def(dst, @regalloc.FixedReg(p0)))
+            pool.push(dst)
+          }
+          3 => {
+            let u0 = pool[next_r(pool.length())]
+            let dst = mk_v(c)
+            ops.push(@regalloc.Use(u0, @regalloc.AnyReg))
+            ops.push(@regalloc.Temp(c))
+            ops.push(@regalloc.Def(dst, @regalloc.AnyReg))
+            pool.push(dst)
+          }
+          _ => {
+            let dst = mk_v(c)
+            if next_r(4) == 0 {
+              remat_vregs.push(dst)
+            }
+            ops.push(@regalloc.Def(dst, @regalloc.AnyReg))
+            pool.push(dst)
+          }
+        }
+        insts.push(@regalloc.Inst::new(ops, is_call~))
+      }
+      blocks_insts.push(insts)
+      block_defs_i[b] = pool_i
+      block_defs_f[b] = pool_f
+    }
+
+    // Wire edges (including back-edges creating loops and critical edges).
+    let blocks : Array[@regalloc.Block] = []
+    for b in 0..<nb {
+      let succs : Array[@regalloc.BranchTarget] = []
+      let n_succ = if b == nb - 1 {
+        next_r(2) // exit or loop back
+      } else if b == 0 { 1 + next_r(2) } else { 1 + next_r(2) }
+      for si in 0..<n_succ {
+        let tgt = if b == 0 {
+          if si == 0 {
+            1
+          } else {
+            1 + next_r(nb - 1)
+          }
+        } else if si == 0 && b < nb - 1 { b + 1 } else { 1 + next_r(nb - 1) }
+        let args : Array[@regalloc.VReg] = []
+        for p in block_params[tgt] {
+          let pool = match p.class {
+            @regalloc.Int => block_defs_i[b]
+            @regalloc.Float | @regalloc.Vector => block_defs_f[b]
+          }
+          args.push(pool[next_r(pool.length())])
+        }
+        succs.push(
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(tgt), args~),
+        )
+      }
+      blocks.push(
+        @regalloc.Block::new(
+          params=block_params[b],
+          insts=blocks_insts[b],
+          succs~,
+        ),
+      )
+    }
+
+    let prog = @regalloc.Program::new(
+      num_vregs=classes.length(),
+      vreg_classes=classes,
+      blocks~,
+      snapshots~,
+      remat_vregs~,
+    )
+    let out = @regalloc.allocate(prog, env)
+    @regalloc.verify(prog, env, out) catch {
+      err => fail("cfg seed=" + seed.to_string() + ": " + err.message())
+    }
+  }
+}
+
+///|
+test "ProgramBuilder: even/odd ReuseInput coalescing, zero-move loop backedge, and entry undef rejection" {
+  let env = make_env(3, 2, 0, 0)
+  let b = @regalloc.ProgramBuilder::new()
+  let entry = b.new_block()
+  let hdr = b.new_block()
+  let exit = b.new_block()
+
+  let init = b.new_int()
+  let step = b.new_int()
+  let acc = b.add_block_param(hdr, @regalloc.Int)
+  let next_acc = b.new_int()
+
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(init)])
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(step)])
+  b.branch(entry, hdr, args=[init])
+
+  // ReuseInput(0) + loop accumulator: even/odd slots allow `next_acc` to share `acc`'s reg.
+  let _ = b.emit(
+    hdr,
+    [
+      @regalloc.Operand::use_any(acc),
+      @regalloc.Operand::use_any(step),
+      @regalloc.Operand::def_reuse(next_acc, 0),
+    ],
+  )
+  b.branch(hdr, hdr, args=[next_acc])
+  b.branch(hdr, exit, args=[])
+  let _ = b.emit(exit, [@regalloc.Operand::use_any(next_acc)])
+
+  let prog = b.build()
+  let out = @regalloc.allocate_and_verify(prog, env)
+  // Zero backedge moves on loop accumulator.
+  assert_eq(out.edge_moves[hdr.id][0].length(), 0)
+  // Zero intra-block edits for ReuseInput(0).
+  assert_eq(out.block_edits[hdr.id].length(), 0)
+  let (bef, aft) = out.edits_by_inst(hdr)
+  assert_eq(bef.length(), 1)
+  assert_eq(aft.length(), 1)
+  assert_eq(out.stats().num_int_spills, 0)
+
+  // Undefined vreg live at CFG entry is rejected.
+  let ub = @regalloc.ProgramBuilder::new()
+  let u0 = ub.new_block()
+  let ghost = ub.new_int()
+  let _ = ub.emit(u0, [@regalloc.Operand::use_any(ghost)])
+  let rejected = try {
+    ignore(@regalloc.allocate(ub.build(), env))
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+  assert_true(rejected)
+
+  // EarlyDef on is_call=true in CFG passes verify.
+  let cb = @regalloc.ProgramBuilder::new()
+  let c0 = cb.new_block()
+  let ca = cb.new_int()
+  let ce = cb.new_int()
+  let _ = cb.emit(c0, [@regalloc.Operand::def_any(ca)])
+  let _ = cb.emit(
+    c0,
+    [@regalloc.Operand::use_any(ca), @regalloc.Operand::early_def_any(ce)],
+    is_call=true,
+  )
+  let _ = cb.emit(
+    c0,
+    [@regalloc.Operand::use_any(ca), @regalloc.Operand::use_any(ce)],
+  )
+  let cout = @regalloc.allocate_and_verify(cb.build(), env)
+  assert_true(
+    cout.home_locs[1] is Some(@regalloc.Reg(p)) &&
+      !env.caller_saved_int.contains(p),
+  )
+}
+
+///|
+test "CFG rematerialization uses zero spill slots and emits block_remats" {
+  let env = make_env(2, 0, 0, 0)
+  let b = @regalloc.ProgramBuilder::new()
+  let bb = b.new_block()
+  let c0 = b.new_remat_int()
+  let c1 = b.new_remat_int()
+  let a = b.new_int()
+  let d = b.new_int()
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(c0)])
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(c1)])
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(a)])
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(d)])
+  let _ = b.emit(
+    bb,
+    [@regalloc.Operand::use_any(a), @regalloc.Operand::use_any(d)],
+  )
+  let _ = b.emit(bb, [@regalloc.Operand::use_any(c0)])
+  let _ = b.emit(bb, [@regalloc.Operand::use_any(c1)])
+  let prog = b.build()
+  let out = @regalloc.allocate_and_verify(prog, env)
+  assert_eq(out.num_int_spills, 0)
+  assert_true(out.stats().num_remats > 0)
+  assert_true(out.block_remats[bb.id].length() > 0)
+  assert_true(@regalloc.format_alloc(prog, out).contains("remat"))
+}
+
+///|
+test "CFG natural-loop-invariant promotion loads on preheader edge" {
+  // 2 int regs: `inv` is spilled due to pressure in entry block; inside loop `hdr`,
+  // only `acc` occupies a register so `inv` is promoted on edge entry -> hdr.
+  let env = make_env(1, 1, 0, 0)
+  let b = @regalloc.ProgramBuilder::new()
+  let entry = b.new_block()
+  let hdr = b.new_block()
+  let exit = b.new_block()
+  let inv = b.new_int()
+  let a = b.new_int()
+  let d = b.new_int()
+  let init = b.new_int()
+  let acc = b.add_block_param(hdr, @regalloc.Int)
+  let next_acc = b.new_int()
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(inv)])
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(a)])
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(d)])
+  // Make `a` and `d` much hotter than `inv` so weighted Belady spills `inv`,
+  // then loop-invariant promotion lifts `inv` into the free register inside `hdr`.
+  for _ in 0..<15 {
+    let _ = b.emit(
+      entry,
+      [@regalloc.Operand::use_any(a), @regalloc.Operand::use_any(d)],
+    )
+  }
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(init)])
+  b.branch(entry, hdr, args=[init])
+  let _ = b.emit(
+    hdr,
+    [
+      @regalloc.Operand::use_any(acc),
+      @regalloc.Operand::use_any(inv),
+      @regalloc.Operand::def_any(next_acc),
+    ],
+  )
+  b.branch(hdr, hdr, args=[next_acc])
+  b.branch(hdr, exit, args=[])
+  let _ = b.emit(exit, [@regalloc.Operand::use_any(inv)])
+  let out = @regalloc.allocate_and_verify(b.build(), env)
+  assert_true(out.home_of(inv) is Some(@regalloc.Stack(_)))
+  assert_true(out.num_splits >= 1)
+  let mut has_edge_load = false
+  for ed in out.edge_moves[entry.id][0] {
+    if ed is @regalloc.Move(@regalloc.Stack(_), @regalloc.Reg(_)) {
+      has_edge_load = true
+    }
+  }
+  assert_true(has_edge_load)
+}
+
+///|
+test "CFG intra-block local splitting promotes multi-use spilled vreg" {
+  let env = make_env(2, 0, 0, 0)
+  let b = @regalloc.ProgramBuilder::new()
+  let entry = b.new_block()
+  let tail = b.new_block()
+  let cold = b.new_int()
+  let a = b.new_int()
+  let d = b.new_int()
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(cold)])
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(a)])
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(d)])
+  for _ in 0..<6 {
+    let _ = b.emit(
+      entry,
+      [@regalloc.Operand::use_any(a), @regalloc.Operand::use_any(d)],
+    )
+  }
+  b.branch(entry, tail)
+  let _ = b.emit(tail, [@regalloc.Operand::use_any(cold)])
+  let _ = b.emit(tail, [@regalloc.Operand::use_any(cold)])
+  let _ = b.emit(tail, [@regalloc.Operand::use_any(cold)])
+  let out = @regalloc.allocate_and_verify(b.build(), env)
+  assert_true(out.home_of(cold) is Some(@regalloc.Stack(_)))
+  assert_true(out.num_splits >= 1)
+  let (before, _) = out.edits_by_inst(tail)
+  let mut reloads = 0
+  for k in 0..<3 {
+    for ed in before[k] {
+      if ed is @regalloc.Move(@regalloc.Stack(_), @regalloc.Reg(_)) {
+        reloads += 1
+      }
+    }
+  }
+  assert_eq(reloads, 1)
+}
+
+///|
+test "cold loop snapshots extend liveness without outweighting hot loop uses" {
+  let env = make_env(2, 0, 0, 0)
+  let b = @regalloc.ProgramBuilder::new()
+  let pre = b.new_block()
+  let hdr = b.new_block(loop_depth=1)
+  let cold = b.new_int()
+  let hot1 = b.new_int()
+  let hot2 = b.new_int()
+  let _ = b.emit(pre, [@regalloc.Operand::def_any(cold)])
+  let _ = b.emit(pre, [@regalloc.Operand::def_any(hot1)])
+  let _ = b.emit(pre, [@regalloc.Operand::def_any(hot2)])
+  b.branch(pre, hdr)
+  for _ in 0..<20 {
+    let idx = b.emit(
+      hdr,
+      [@regalloc.Operand::use_any(hot1), @regalloc.Operand::use_any(hot2)],
+    )
+    b.add_snapshot(hdr, idx, [cold])
+  }
+  b.branch(hdr, hdr)
+  let prog = b.build()
+  let out = @regalloc.allocate_and_verify(prog, env)
+  assert_true(out.home_of(cold) is Some(@regalloc.Stack(_)))
+  assert_true(out.home_of(hot1) is Some(@regalloc.Reg(_)))
+  assert_true(out.home_of(hot2) is Some(@regalloc.Reg(_)))
+  assert_eq(out.snapshot_locs.length(), 20)
+  for locs in out.snapshot_locs {
+    let mut found_cold = false
+    for pair in locs {
+      if pair.0 == cold {
+        found_cold = true
+      }
+    }
+    assert_true(found_cold)
+  }
+}
+
+///|
+test "Belady furthest-next-use evicts idle long-lived variable to keep short-lived temps in registers" {
+  let env = make_env(2, 0, 0, 0)
+  let b = @regalloc.ProgramBuilder::new()
+  let bb = b.new_block()
+  let long1 = b.new_int()
+  let long2 = b.new_int()
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(long1)])
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(long2)])
+  let temps : Array[@regalloc.VReg] = []
+  for k in 0..<6 {
+    let t = b.new_int()
+    temps.push(t)
+    let _ = b.emit(bb, [@regalloc.Operand::def_any(t)])
+    let _ = b.emit(bb, [@regalloc.Operand::use_any(t)])
+    let _ = b.emit(bb, [@regalloc.Operand::use_any(t)])
+    if k == 2 {
+      let _ = b.emit(bb, [@regalloc.Operand::use_any(long1)])
+      let _ = b.emit(bb, [@regalloc.Operand::use_any(long2)])
+    }
+    if k == 4 {
+      let _ = b.emit(bb, [@regalloc.Operand::use_any(long1)])
+      let _ = b.emit(bb, [@regalloc.Operand::use_any(long2)])
+    }
+    let _ = b.emit(bb, [])
+    let _ = b.emit(bb, [])
+  }
+  let _ = b.emit(bb, [@regalloc.Operand::use_any(long1)])
+  let _ = b.emit(bb, [@regalloc.Operand::use_any(long2)])
+  let out = @regalloc.allocate_and_verify(b.build(), env)
+  assert_true(
+    out.home_of(long1) is Some(@regalloc.Stack(_)) ||
+      out.home_of(long2) is Some(@regalloc.Stack(_)),
+  )
+  for t in temps {
+    assert_true(out.home_of(t) is Some(@regalloc.Reg(_)))
+  }
+  assert_true(out.total_spills() <= 2)
+}
+
+///|
+test "Vector register class allocation, spill, caller-saved clobber, and stack cycle breaking" {
+  let vreg0 = @regalloc.PReg::vec(0)
+  let vreg1 = @regalloc.PReg::vec(1)
+  let env = @regalloc.MachineEnv::new(
+    preferred_int=[@regalloc.PReg::int(0)],
+    non_preferred_int=[@regalloc.PReg::int(1)],
+    preferred_float=[],
+    non_preferred_float=[],
+    caller_saved_int=[@regalloc.PReg::int(0)],
+    caller_saved_float=[],
+    scratch_int=@regalloc.PReg::int(30),
+    scratch_float=@regalloc.PReg::float(31),
+    preferred_vec=[vreg0],
+    non_preferred_vec=[vreg1],
+    caller_saved_vec=[vreg0],
+    scratch_vec=@regalloc.PReg::vec(31),
+  )
+  let b = @regalloc.ProgramBuilder::new()
+  let bb = b.new_block()
+  let a = b.new_vec()
+  let c = b.new_vec()
+  let d = b.new_vec()
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(a)])
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(c)])
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(d)])
+  // Force a call while all 3 vector values are live (1 callee-saved, 1 caller-saved, 1 spilled).
+  let _ = b.emit(bb, [], is_call=true)
+  let _ = b.emit(
+    bb,
+    [@regalloc.Operand::use_any(a), @regalloc.Operand::use_any(c)],
+  )
+  let _ = b.emit(bb, [@regalloc.Operand::use_any(d)])
+  let out = @regalloc.allocate_and_verify(b.build(), env)
+  assert_true(out.num_vec_spills >= 1)
+  assert_eq(
+    out.total_spills(),
+    out.num_int_spills + out.num_float_spills + out.num_vec_spills,
+  )
+  assert_eq(out.stats().num_vec_spills, out.num_vec_spills)
+  assert_true(out.used_callee_saved.contains(vreg1))
+
+  // Vector Stack <-> Stack cycle breaking via scratch_vec.
+  let vs0 = @regalloc.Stack(@regalloc.SpillSlot::new(0, @regalloc.Vector))
+  let vs1 = @regalloc.Stack(@regalloc.SpillSlot::new(1, @regalloc.Vector))
+  let sc_i = @regalloc.PReg::int(30)
+  let sc_f = @regalloc.PReg::float(31)
+  let sc_v = @regalloc.PReg::vec(31)
+  let edits = @regalloc.resolve_parallel_moves_checked(
+    [(vs0, vs1), (vs1, vs0)],
+    sc_i,
+    sc_f,
+    scratch_vec=sc_v,
+  )
+  let st : Map[@regalloc.Allocation, Int32] = Map([])
+  st[vs0] = 77
+  st[vs1] = 88
+  for ed in edits {
+    match ed {
+      @regalloc.Move(src, dst) => {
+        assert_false(src is @regalloc.Stack(_) && dst is @regalloc.Stack(_))
+        st[dst] = st.get(src).unwrap()
+      }
+    }
+  }
+  assert_eq(st.get(vs0), Some(88))
+  assert_eq(st.get(vs1), Some(77))
+}
+
+///|
+test "Constraint::Any avoids reload/spill edits and handles FixedReg collision on home" {
+  let env = make_env(2, 0, 0, 0)
+  let b = @regalloc.ProgramBuilder::new()
+  let bb = b.new_block()
+  let h0 = b.new_int()
+  let h1 = b.new_int()
+  let cold = b.new_int()
+  // Define cold with Constraint::Any while hot values stay in registers.
+  let def_cold_idx = b.emit(bb, [@regalloc.Operand::def_any_loc(cold)])
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(h0)])
+  let _ = b.emit(bb, [@regalloc.Operand::def_any(h1)])
+  // Hammer h0/h1 so they strictly outweight cold and stay in regs.
+  for _ in 0..<5 {
+    let _ = b.emit(
+      bb,
+      [@regalloc.Operand::use_any(h0), @regalloc.Operand::use_any(h1)],
+    )
+  }
+  // Use cold directly via Constraint::Any: should read Stack slot with zero reload edits.
+  let use_cold_idx = b.emit(bb, [@regalloc.Operand::use_any_loc(cold)])
+  // Keep h0 and h1 live past use_cold.
+  let _ = b.emit(
+    bb,
+    [@regalloc.Operand::use_any(h0), @regalloc.Operand::use_any(h1)],
+  )
+  let out = @regalloc.allocate_and_verify(b.build(), env)
+  assert_true(out.home_of(cold) is Some(@regalloc.Stack(_)))
+  assert_true(
+    out.block_inst_allocs[bb.id][def_cold_idx][0] is @regalloc.Stack(_),
+  )
+  assert_true(
+    out.block_inst_allocs[bb.id][use_cold_idx][0] is @regalloc.Stack(_),
+  )
+  let (before, after) = out.edits_by_inst(bb)
+  assert_eq(before[def_cold_idx].length(), 0)
+  assert_eq(after[def_cold_idx].length(), 0)
+  assert_eq(before[use_cold_idx].length(), 0)
+
+  // Now test Use(v, Any) colliding with FixedReg Use on v's home register.
+  let env1 = make_env(2, 0, 0, 0)
+  let r0 = @regalloc.PReg::int(0)
+  let b2 = @regalloc.ProgramBuilder::new()
+  let bb2 = b2.new_block()
+  let v0 = b2.new_int()
+  let v1 = b2.new_int()
+  let _ = b2.emit(bb2, [@regalloc.Operand::def_fixed(v0, r0)])
+  let _ = b2.emit(bb2, [@regalloc.Operand::def_any(v1)])
+  let _ = b2.emit(
+    bb2,
+    [@regalloc.Operand::use_fixed(v1, r0), @regalloc.Operand::use_any_loc(v0)],
+  )
+  let _ = @regalloc.allocate_and_verify(b2.build(), env1)
+}
+
+///|
+test "SafepointMap tracks GC roots across callee-saved, caller-saved, spilled slots, and branches" {
+  let r0 = @regalloc.PReg::int(0) // caller-saved
+  let r1 = @regalloc.PReg::int(1) // callee-saved
+  let env = make_env(1, 1, 0, 0)
+  let b = @regalloc.ProgramBuilder::new()
+  let entry = b.new_block()
+  let then_b = b.new_block()
+  let else_b = b.new_block()
+  let join = b.new_block()
+  let gc_callee = b.new_gc_int()
+  let gc_caller = b.new_gc_int()
+  let gc_spill = b.new_gc_int()
+  let plain = b.new_int()
+  let _ = b.emit(entry, [@regalloc.Operand::def_fixed(gc_caller, r0)])
+  let _ = b.emit(entry, [@regalloc.Operand::def_fixed(gc_callee, r1)])
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(gc_spill)])
+  let _ = b.emit(entry, [@regalloc.Operand::def_any(plain)])
+  // Keep gc_caller locked in r0 across a safepoint call inside then_b by giving it
+  // high weight and forcing gc_callee into r1; all 3 GC roots + plain are live across.
+  b.branch(entry, then_b)
+  b.branch(entry, else_b)
+  let sp_idx = b.emit(then_b, [], is_call=true, is_safepoint=true)
+  b.branch(then_b, join)
+  b.branch(else_b, join)
+  let _ = b.emit(
+    join,
+    [
+      @regalloc.Operand::use_any(gc_callee),
+      @regalloc.Operand::use_any(gc_caller),
+    ],
+  )
+  let _ = b.emit(
+    join,
+    [@regalloc.Operand::use_any(gc_spill), @regalloc.Operand::use_any(plain)],
+  )
+  let out = @regalloc.allocate_and_verify(b.build(), env)
+  assert_eq(out.safepoints.length(), 1)
+  let sp = out.safepoints[0]
+  assert_eq(sp.block, then_b)
+  assert_eq(sp.inst_idx, sp_idx)
+  // Caller-saved r0 must NEVER appear live in the safepoint map after call clobber.
+  assert_false(sp.live_regs.contains(r0))
+  // With 3 GC roots and only 2 int regs (1 callee-saved), at least 2 roots live in spill slots.
+  assert_true(sp.live_regs.length() + sp.live_slots.length() >= 3)
+  assert_true(sp.live_slots.length() >= 2)
+  let dumped = @regalloc.format_alloc(b.build(), out)
+  assert_true(dumped.contains("safepoints:"))
+}
+
+///|
+priv struct MiniIR {
+  classes : Array[@regalloc.RegClass]
+  blocks : Array[@regalloc.Block]
+}
+
+///|
+impl @regalloc.Function for MiniIR with fn num_vregs(self) {
+  self.classes.length()
+}
+
+///|
+impl @regalloc.Function for MiniIR with fn vreg_class(self, v) {
+  self.classes[v.id]
+}
+
+///|
+impl @regalloc.Function for MiniIR with fn num_blocks(self) {
+  self.blocks.length()
+}
+
+///|
+impl @regalloc.Function for MiniIR with fn entry_block(_self) {
+  @regalloc.BlockId::new(0)
+}
+
+///|
+impl @regalloc.Function for MiniIR with fn block_params(self, block) {
+  self.blocks[block.id].params
+}
+
+///|
+impl @regalloc.Function for MiniIR with fn block_insts(self, block) {
+  self.blocks[block.id].insts
+}
+
+///|
+impl @regalloc.Function for MiniIR with fn block_succs(self, block) {
+  self.blocks[block.id].succs
+}
+
+///|
+test "custom Function trait implementation allocates and verifies directly" {
+  let env = make_env(2, 1, 0, 0)
+  let v0 = @regalloc.VReg::int(0)
+  let v1 = @regalloc.VReg::int(1)
+  let v2 = @regalloc.VReg::int(2)
+  let ir : MiniIR = {
+    classes: [@regalloc.Int, @regalloc.Int, @regalloc.Int],
+    blocks: [
+      @regalloc.Block::new(
+        insts=[
+          @regalloc.Inst::new([@regalloc.Operand::def_any(v0)]),
+          @regalloc.Inst::new([@regalloc.Operand::def_any(v1)]),
+        ],
+        succs=[
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(1), args=[v0]),
+        ],
+      ),
+      @regalloc.Block::new(
+        params=[v2],
+        insts=[
+          @regalloc.Inst::new(
+            [@regalloc.Operand::use_any(v2), @regalloc.Operand::use_any(v1)],
+          ),
+        ],
+      ),
+    ],
+  }
+  let out = ir |> @regalloc.allocate_func_and_verify(env)
+  assert_true(out.home_of(v0) is Some(@regalloc.Reg(_)))
+  assert_true(out.home_of(v1) is Some(@regalloc.Reg(_)))
+  assert_true(out.home_of(v2) is Some(@regalloc.Reg(_)))
+  assert_eq(out.total_spills(), 0)
+  let summary = @fmt.format!(
+    "spills={} regs={}",
+    out.total_spills(),
+    out.stats().num_reg_homes,
+  )
+  assert_eq(summary, "spills=0 regs=3")
+}

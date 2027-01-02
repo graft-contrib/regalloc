@@ -1,0 +1,126 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/regalloc/isa/abi"
+
+import {
+  "graft-contrib/regalloc",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn[P] build_isa_output(String, @regalloc.AllocOutput, (@regalloc.PReg) -> P) -> IsaAllocOutput[P]
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct AArch64Isa {
+}
+pub fn AArch64Isa::decode(Self, @regalloc.PReg) -> Arm64PReg
+pub fn AArch64Isa::encode(Self, Arm64PReg) -> @regalloc.PReg
+pub fn AArch64Isa::env_for(Self, Arm64Abi) -> @regalloc.MachineEnv
+pub fn AArch64Isa::isa_name(Self) -> String
+pub fn AArch64Isa::lower_func(Self, Arm64Func) -> @regalloc.Program
+pub fn AArch64Isa::new() -> Self
+pub fn AArch64Isa::reg_class(Self, Arm64RegClass) -> @regalloc.RegClass
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum Arm64Abi {
+  Aapcs64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Arm64Func {
+  name : String
+  program : @regalloc.Program
+}
+pub fn Arm64Func::new(String, @regalloc.Program) -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum Arm64PReg {
+  X(Int32)
+  D(Int32)
+  Q(Int32)
+}
+pub fn Arm64PReg::mnemonic(Self) -> String
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum Arm64RegClass {
+  XReg
+  DReg
+  QReg
+}
+
+#derive(Eq, @debug.Debug)
+pub struct IsaAllocOutput[P] {
+  isa_name : String
+  output : @regalloc.AllocOutput
+  used_callee_saved : Array[P]
+  home_assignments : Array[RegAssignment[P]?]
+}
+pub fn[P] IsaAllocOutput::home_of(Self[P], @regalloc.VReg) -> RegAssignment[P]?
+pub fn[P] IsaAllocOutput::stats(Self[P]) -> @regalloc.AllocStats
+pub fn[P] IsaAllocOutput::total_spills(Self[P]) -> Int32
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum RegAssignment[P] {
+  Phys(P)
+  Spill(@regalloc.SpillSlot)
+}
+pub fn RegAssignment::from_alloc(@regalloc.Allocation) -> Self[@regalloc.PReg]
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum X86Abi {
+  SysV
+  Win64
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct X86Func {
+  name : String
+  program : @regalloc.Program
+}
+pub fn X86Func::new(String, @regalloc.Program) -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum X86PReg {
+  Gpr(Int32)
+  Xmm(Int32)
+  Ymm(Int32)
+}
+pub fn X86PReg::mnemonic(Self) -> String
+pub fn X86PReg::r10() -> Self
+pub fn X86PReg::r11() -> Self
+pub fn X86PReg::r12() -> Self
+pub fn X86PReg::r13() -> Self
+pub fn X86PReg::r14() -> Self
+pub fn X86PReg::r15() -> Self
+pub fn X86PReg::r8() -> Self
+pub fn X86PReg::r9() -> Self
+pub fn X86PReg::rax() -> Self
+pub fn X86PReg::rbx() -> Self
+pub fn X86PReg::rcx() -> Self
+pub fn X86PReg::rdi() -> Self
+pub fn X86PReg::rdx() -> Self
+pub fn X86PReg::rsi() -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum X86RegClass {
+  Gpr64
+  Fpr64
+  Vec256
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct X86_64Isa {
+}
+pub fn X86_64Isa::decode(Self, @regalloc.PReg) -> X86PReg
+pub fn X86_64Isa::encode(Self, X86PReg) -> @regalloc.PReg
+pub fn X86_64Isa::env_for(Self, X86Abi) -> @regalloc.MachineEnv
+pub fn X86_64Isa::isa_name(Self) -> String
+pub fn X86_64Isa::lower_func(Self, X86Func) -> @regalloc.Program
+pub fn X86_64Isa::new() -> Self
+pub fn X86_64Isa::reg_class(Self, X86RegClass) -> @regalloc.RegClass
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,541 @@
+///|
+/// Associated-type `RegTarget` (`PReg`, `Bank`, `SpillSlot`) and `RegFunction`
+/// (`Inst`, `Block`) abstractions projected through Match Types and lowered
+/// with zero virtualization via `#graft.monomorph` + `const VERIFY : Bool`.
+
+///|
+/// Concrete stack frame spill slot carrying byte offset, bank alignment, and slot index.
+#derive(Eq, Hash, Debug)
+pub(all) struct FrameSlot {
+  index : Int32
+  class : @regalloc.RegClass
+  byte_offset : Int32
+  byte_size : Int32
+}
+
+///|
+pub fn FrameSlot::from_spill(s : @regalloc.SpillSlot) -> FrameSlot {
+  let byte_size : Int32 = match s.class {
+    Int => 8
+    Float => 8
+    Vector => 32
+  }
+  {
+    index: s.index,
+    class: s.class,
+    byte_offset: s.index * byte_size,
+    byte_size,
+  }
+}
+
+///|
+/// Typed storage slot parameterized by target physical register `P` and target
+/// spill slot representation `S`.
+#derive(Eq, Hash, Debug)
+pub(all) enum TargetSlot[P, S] {
+  Phys(P)
+  Spill(S)
+}
+
+///|
+/// Typed register allocation result parameterized by a target's associated
+/// `PReg`, `Bank`, and `SpillSlot` types.
+#derive(Eq, Debug)
+pub(all) struct TargetAllocation[P, B, S] {
+  target_name : String
+  func_name : String
+  output : @regalloc.AllocOutput
+  used_callee_saved : Array[P]
+  home_slots : Array[TargetSlot[P, S]?]
+  bank_spills : Array[(B, Int32)]
+}
+
+///|
+pub fn[P, B, S] TargetAllocation::total_spills(
+  self : TargetAllocation[P, B, S],
+) -> Int32 {
+  self.output.total_spills()
+}
+
+///|
+pub fn[P, B, S] TargetAllocation::home_of(
+  self : TargetAllocation[P, B, S],
+  v : @regalloc.VReg,
+) -> TargetSlot[P, S]? {
+  if v.id >= 0 && v.id < self.home_slots.length() {
+    self.home_slots[v.id]
+  } else {
+    None
+  }
+}
+
+///|
+/// Associated-type trait describing a target machine architecture for register
+/// allocation (`type PReg`, `type Bank`, `type SpillSlot`).
+pub(open) trait RegTarget {
+  type PReg
+  type Bank
+  type SpillSlot
+  fn target_name(self : Self) -> String
+  fn build_env(self : Self) -> @regalloc.MachineEnv
+  fn bank_of_class(self : Self, cls : @regalloc.RegClass) -> Self::Bank
+  fn decode_reg(self : Self, p : @regalloc.PReg) -> Self::PReg
+  fn encode_reg(self : Self, p : Self::PReg) -> @regalloc.PReg
+  fn decode_spill(self : Self, s : @regalloc.SpillSlot) -> Self::SpillSlot
+}
+
+///|
+/// Associated-type trait describing a compilable SSA function (`type Inst`, `type Block`).
+pub(open) trait RegFunction {
+  type Inst
+  type Block
+  fn fn_name(self : Self) -> String
+  fn to_program(self : Self) -> @regalloc.Program
+  fn block_count(self : Self) -> Int32
+  fn inst_at(self : Self, block : Self::Block, idx : Int32) -> Self::Inst
+  fn block_id(self : Self, block : Self::Block) -> @regalloc.BlockId
+}
+
+///|
+/// Concrete `RegFunction` wrapper for named `@regalloc.Program` inputs.
+#derive(Eq, Debug)
+pub(all) struct SsaFunc {
+  name : String
+  program : @regalloc.Program
+}
+
+///|
+pub fn SsaFunc::new(name : String, program : @regalloc.Program) -> SsaFunc {
+  { name, program, }
+}
+
+///|
+pub impl RegFunction for SsaFunc {
+  type Inst = @regalloc.Inst
+  type Block = @regalloc.BlockId
+  fn fn_name(self) {
+    self.name
+  }
+  fn to_program(self) {
+    self.program
+  }
+  fn block_count(self) {
+    self.program.blocks.length()
+  }
+  fn inst_at(self, block, idx) {
+    self.program.blocks[block.id].insts[idx]
+  }
+  fn block_id(_self, block) {
+    block
+  }
+}
+
+// Concrete RegTarget Implementations (x86-64, AArch64, RISC-V 64)
+
+///|
+/// x86-64 `RegTarget` binding `PReg = @abi.X86PReg`, `Bank = @abi.X86RegClass`,
+/// and `SpillSlot = FrameSlot`.
+#derive(Eq, Debug)
+pub(all) struct X86_64Target {
+  abi : @abi.X86Abi
+}
+
+///|
+pub fn X86_64Target::new(abi : @abi.X86Abi) -> X86_64Target {
+  X86_64Target::{ abi, }
+}
+
+///|
+pub impl RegTarget for X86_64Target {
+  type PReg = @abi.X86PReg
+  type Bank = @abi.X86RegClass
+  type SpillSlot = FrameSlot
+  fn target_name(self) {
+    match self.abi {
+      SysV => "x86_64-sysv"
+      Win64 => "x86_64-win64"
+    }
+  }
+  fn build_env(self) {
+    @abi.X86_64Isa::new().env_for(self.abi)
+  }
+  fn bank_of_class(_self, cls) {
+    match cls {
+      Int => @abi.Gpr64
+      Float => @abi.Fpr64
+      Vector => @abi.Vec256
+    }
+  }
+  fn decode_reg(_self, p) {
+    @abi.X86_64Isa::new().decode(p)
+  }
+  fn encode_reg(_self, p) {
+    @abi.X86_64Isa::new().encode(p)
+  }
+  fn decode_spill(_self, s) {
+    FrameSlot::from_spill(s)
+  }
+}
+
+///|
+/// AArch64 AAPCS64 `RegTarget` binding `PReg = @abi.Arm64PReg`,
+/// `Bank = @abi.Arm64RegClass`, and `SpillSlot = FrameSlot`.
+#derive(Eq, Debug)
+pub(all) struct AArch64Target {
+  abi : @abi.Arm64Abi
+}
+
+///|
+pub fn AArch64Target::new(
+  abi~ : @abi.Arm64Abi = @abi.Aapcs64,
+) -> AArch64Target {
+  AArch64Target::{ abi, }
+}
+
+///|
+pub impl RegTarget for AArch64Target {
+  type PReg = @abi.Arm64PReg
+  type Bank = @abi.Arm64RegClass
+  type SpillSlot = FrameSlot
+  fn target_name(_self) {
+    "aarch64-aapcs64"
+  }
+  fn build_env(self) {
+    @abi.AArch64Isa::new().env_for(self.abi)
+  }
+  fn bank_of_class(_self, cls) {
+    match cls {
+      Int => @abi.XReg
+      Float => @abi.DReg
+      Vector => @abi.QReg
+    }
+  }
+  fn decode_reg(_self, p) {
+    @abi.AArch64Isa::new().decode(p)
+  }
+  fn encode_reg(_self, p) {
+    @abi.AArch64Isa::new().encode(p)
+  }
+  fn decode_spill(_self, s) {
+    FrameSlot::from_spill(s)
+  }
+}
+
+///|
+/// RISC-V 64 register bank classification (LP64D + RVV).
+#derive(Eq, Hash, Debug)
+pub(all) enum RiscVBank {
+  XInt
+  FDouble
+  VVec
+}
+
+///|
+/// Typed RISC-V 64 physical register (`X(0..31)`, `F(0..31)`, `V(0..31)`).
+#derive(Eq, Hash, Debug)
+pub(all) enum RiscVPReg {
+  X(Int32)
+  F(Int32)
+  V(Int32)
+}
+
+///|
+pub fn RiscVPReg::mnemonic(self : RiscVPReg) -> String {
+  match self {
+    X(n) => @fmt.format!("x{}", n)
+    F(n) => @fmt.format!("f{}", n)
+    V(n) => @fmt.format!("v{}", n)
+  }
+}
+
+///|
+/// RISC-V 64 LP64D `RegTarget` (`t0`/`ft0`/`v0` reserved as scratch; `a0..a7`,
+/// `t1..t6` caller-saved; `s2..s11`, `fs0..fs7` callee-saved).
+#valtype
+#derive(Eq, Debug)
+pub(all) struct RiscV64Target {}
+
+///|
+pub fn RiscV64Target::new() -> RiscV64Target {
+  RiscV64Target::{ }
+}
+
+///|
+pub impl RegTarget for RiscV64Target {
+  type PReg = RiscVPReg
+  type Bank = RiscVBank
+  type SpillSlot = FrameSlot
+  fn target_name(_self) {
+    "riscv64-lp64d"
+  }
+  fn build_env(_self) {
+    let caller_int : Array[@regalloc.PReg] = [
+      @regalloc.PReg::int(10),
+      @regalloc.PReg::int(11),
+      @regalloc.PReg::int(12),
+      @regalloc.PReg::int(13),
+      @regalloc.PReg::int(14),
+      @regalloc.PReg::int(15),
+      @regalloc.PReg::int(16),
+      @regalloc.PReg::int(17),
+      @regalloc.PReg::int(6),
+      @regalloc.PReg::int(7),
+      @regalloc.PReg::int(28),
+      @regalloc.PReg::int(29),
+      @regalloc.PReg::int(30),
+      @regalloc.PReg::int(31),
+    ]
+    let callee_int : Array[@regalloc.PReg] = [
+      @regalloc.PReg::int(18),
+      @regalloc.PReg::int(19),
+      @regalloc.PReg::int(20),
+      @regalloc.PReg::int(21),
+      @regalloc.PReg::int(22),
+      @regalloc.PReg::int(23),
+      @regalloc.PReg::int(24),
+      @regalloc.PReg::int(25),
+      @regalloc.PReg::int(26),
+      @regalloc.PReg::int(27),
+    ]
+    let caller_fp : Array[@regalloc.PReg] = [
+      @regalloc.PReg::float(10),
+      @regalloc.PReg::float(11),
+      @regalloc.PReg::float(12),
+      @regalloc.PReg::float(13),
+      @regalloc.PReg::float(14),
+      @regalloc.PReg::float(15),
+      @regalloc.PReg::float(16),
+      @regalloc.PReg::float(17),
+      @regalloc.PReg::float(1),
+      @regalloc.PReg::float(2),
+      @regalloc.PReg::float(3),
+      @regalloc.PReg::float(4),
+    ]
+    let callee_fp : Array[@regalloc.PReg] = [
+      @regalloc.PReg::float(8),
+      @regalloc.PReg::float(9),
+      @regalloc.PReg::float(18),
+      @regalloc.PReg::float(19),
+      @regalloc.PReg::float(20),
+      @regalloc.PReg::float(21),
+      @regalloc.PReg::float(22),
+      @regalloc.PReg::float(23),
+    ]
+    let caller_vec : Array[@regalloc.PReg] = [
+      @regalloc.PReg::vec(1),
+      @regalloc.PReg::vec(2),
+      @regalloc.PReg::vec(3),
+      @regalloc.PReg::vec(4),
+      @regalloc.PReg::vec(5),
+      @regalloc.PReg::vec(6),
+      @regalloc.PReg::vec(7),
+      @regalloc.PReg::vec(8),
+    ]
+    @regalloc.MachineEnv::new(
+      preferred_int=caller_int,
+      non_preferred_int=callee_int,
+      preferred_float=caller_fp,
+      non_preferred_float=callee_fp,
+      caller_saved_int=caller_int,
+      caller_saved_float=caller_fp,
+      scratch_int=@regalloc.PReg::int(5),
+      scratch_float=@regalloc.PReg::float(0),
+      preferred_vec=caller_vec,
+      non_preferred_vec=[],
+      caller_saved_vec=caller_vec,
+      scratch_vec=@regalloc.PReg::vec(0),
+    )
+  }
+  fn bank_of_class(_self, cls) {
+    match cls {
+      Int => XInt
+      Float => FDouble
+      Vector => VVec
+    }
+  }
+  fn decode_reg(_self, p) {
+    match p.class {
+      Int => X(p.index)
+      Float => F(p.index)
+      Vector => V(p.index)
+    }
+  }
+  fn encode_reg(_self, p) {
+    match p {
+      X(i) => @regalloc.PReg::int(i)
+      F(i) => @regalloc.PReg::float(i)
+      V(i) => @regalloc.PReg::vec(i)
+    }
+  }
+  fn decode_spill(_self, s) {
+    FrameSlot::from_spill(s)
+  }
+}
+
+// Match Types Projecting RegTarget / RegFunction Associated Types
+
+///|
+/// Match Type projecting `T::PReg` for built-in or user-defined `RegTarget`s.
+pub type TargetPRegOf[T] = match T {
+  X86_64Target => @abi.X86PReg
+  AArch64Target => @abi.Arm64PReg
+  RiscV64Target => RiscVPReg
+  _ => T::PReg
+}
+
+///|
+/// Match Type projecting `T::Bank` for built-in or user-defined `RegTarget`s.
+pub type TargetBankOf[T] = match T {
+  X86_64Target => @abi.X86RegClass
+  AArch64Target => @abi.Arm64RegClass
+  RiscV64Target => RiscVBank
+  _ => T::Bank
+}
+
+///|
+/// Match Type projecting `T::SpillSlot` for built-in or user-defined `RegTarget`s.
+pub type TargetSpillOf[T] = match T {
+  X86_64Target => FrameSlot
+  AArch64Target => FrameSlot
+  RiscV64Target => FrameSlot
+  _ => T::SpillSlot
+}
+
+///|
+/// Match Type projecting `F::Block` for `RegFunction` types.
+pub type FuncBlockOf[F] = match F {
+  SsaFunc => @regalloc.BlockId
+  _ => F::Block
+}
+
+///|
+/// Match Type projecting `F::Inst` for `RegFunction` types.
+pub type FuncInstOf[F] = match F {
+  SsaFunc => @regalloc.Inst
+  _ => F::Inst
+}
+
+///|
+/// Match Type lifting any heterogeneous `NamedTuple` row of `RegTarget`s into a
+/// same-labeled `NamedTuple` row of `TargetAllocation[T::PReg, T::Bank, T::SpillSlot]`.
+pub type TargetAllocsRow[R : NamedTuple] = match R {
+  #() => #()
+  #(K : T, ..Rest) => #(
+    K : TargetAllocation[T::PReg, T::Bank, T::SpillSlot],
+    ..TargetAllocsRow[Rest]
+  )
+}
+
+// Monomorphized Allocator Instantiation
+
+///|
+#doc(hidden)
+pub fn[P, B, S] assemble_target_allocation(
+  target_name : String,
+  func_name : String,
+  output : @regalloc.AllocOutput,
+  decode_reg : (@regalloc.PReg) -> P,
+  decode_spill : (@regalloc.SpillSlot) -> S,
+  bank_of_class : (@regalloc.RegClass) -> B,
+) -> TargetAllocation[P, B, S] {
+  let used_callee_saved = output.used_callee_saved.map(decode_reg)
+  let home_slots : Array[TargetSlot[P, S]?] = Array(
+    capacity=output.home_locs.length(),
+  )
+  for h in output.home_locs {
+    let slot : TargetSlot[P, S]? = match h {
+      Some(Reg(p)) => Some(Phys(decode_reg(p)))
+      Some(Stack(s)) => Some(Spill(decode_spill(s)))
+      None => None
+    }
+    home_slots.push(slot)
+  }
+  let bank_spills : Array[(B, Int32)] = [
+    (bank_of_class(@regalloc.Int), output.num_int_spills),
+    (bank_of_class(@regalloc.Float), output.num_float_spills),
+    (bank_of_class(@regalloc.Vector), output.num_vec_spills),
+  ]
+  {
+    target_name,
+    func_name,
+    output,
+    used_callee_saved,
+    home_slots,
+    bank_spills,
+  }
+}
+
+///|
+/// Zero-virtualization register allocator instantiation over any `T : RegTarget`
+/// and `F : RegFunction`, with compile-time `const VERIFY : Bool` verification
+/// dispatch. Lowers directly to concrete per-target calls with zero trait objects.
+#graft.monomorph
+pub fn[T : RegTarget, F : RegFunction, const VERIFY : Bool] allocate_for_target(
+  target : T,
+  func : F,
+) -> TargetAllocation[T::PReg, T::Bank, T::SpillSlot] raise @regalloc.RegAllocError {
+  let env = target.build_env()
+  let prog = func.to_program()
+  let out = #inline match VERIFY {
+    true => @regalloc.allocate_and_verify(prog, env)
+    false => @regalloc.allocate(prog, env)
+  }
+  assemble_target_allocation(
+    target.target_name(),
+    func.fn_name(),
+    out,
+    fn(p) { target.decode_reg(p) },
+    fn(s) { target.decode_spill(s) },
+    fn(c) { target.bank_of_class(c) },
+  )
+}
+
+///|
+/// Extracts the target-native physical register `T::PReg` assigned to operand
+/// `op_idx` of `block[inst_idx]`, using `F::Block` directly.
+#graft.monomorph
+pub fn[T : RegTarget, F : RegFunction] inst_operand_reg(
+  target : T,
+  func : F,
+  alloc : TargetAllocation[T::PReg, T::Bank, T::SpillSlot],
+  block : F::Block,
+  inst_idx : Int32,
+  op_idx : Int32,
+) -> T::PReg raise @regalloc.RegAllocError {
+  let bid = func.block_id(block)
+  let p = alloc.output.inst_reg(bid, inst_idx, op_idx)
+  target.decode_reg(p)
+}
+
+///|
+/// Reads instruction `idx` from `block` using `F::Block -> F::Inst`.
+#graft.monomorph
+pub fn[F : RegFunction] func_inst_at(
+  func : F,
+  block : F::Block,
+  idx : Int32,
+) -> F::Inst {
+  func.inst_at(block, idx)
+}
+
+///|
+/// Instantiates and runs register allocation for one `RegFunction` across an
+/// entire heterogeneous `NamedTuple` row of `RegTarget` architectures in a
+/// single zero-virtualization pass (`All[Targets, RegTarget]`).
+#graft.monomorph
+pub fn[Targets : NamedTuple, F : RegFunction, const VERIFY : Bool] allocate_target_matrix(
+  targets : Targets,
+  func : F,
+) -> TargetAllocsRow[Targets] raise @regalloc.RegAllocError where All[Targets, RegTarget] {
+  #inline match Targets {
+    #() => #()
+    #(K : T, ..Rest) => {
+      let (head, rest) = @tuple.split_head(targets)
+      let one = allocate_for_target[T, F, VERIFY](head, func)
+      @tuple.cons_named[K](
+        one,
+        allocate_target_matrix[Rest, F, VERIFY](rest, func),
+      )
+    }
+  }
+}

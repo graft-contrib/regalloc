@@ -1,0 +1,677 @@
+///|
+/// Associated-type `TargetIsa` abstraction, Rank-1 HKT `RegFunctor` over
+/// `RegAssignment[P]`, and concrete `X86_64Isa` (SysV / Win64) & `AArch64Isa`
+/// (AAPCS64) implementations with `#graft.monomorph` zero-boxing dispatch.
+
+///|
+/// Polymorphic storage assignment parameterized by target physical register `P`.
+#derive(Eq, Hash, Debug)
+pub(all) enum RegAssignment[P] {
+  Phys(P)
+  Spill(@regalloc.SpillSlot)
+}
+
+///|
+/// Converts an erased `@regalloc.Allocation` into `RegAssignment[@regalloc.PReg]`.
+pub fn RegAssignment::from_alloc(
+  a : @regalloc.Allocation,
+) -> RegAssignment[@regalloc.PReg] {
+  match a {
+    Reg(p) => Phys(p)
+    Stack(s) => Spill(s)
+  }
+}
+
+///|
+/// Rank-1 HKT functor (`where Self[_]`) over register-bearing containers
+/// (`RegAssignment[_]`, `Option[_]`, `Array[_]`), translating erased
+/// `@regalloc.PReg` handles into ISA-native registers (`X86PReg`, `Arm64PReg`).
+pub(open) trait RegFunctor where Self[_] {
+  fn[A, B] map_reg(fa : Self[A], f : (A) -> B) -> Self[B]
+}
+
+///|
+pub impl RegFunctor for RegAssignment[_] {
+  fn map_reg(fa, f) {
+    match fa {
+      Phys(p) => Phys(f(p))
+      Spill(s) => Spill(s)
+    }
+  }
+}
+
+///|
+pub impl RegFunctor for Option[_] {
+  fn map_reg(fa, f) {
+    match fa {
+      Some(x) => Some(f(x))
+      None => None
+    }
+  }
+}
+
+///|
+pub impl RegFunctor for Array[_] {
+  fn map_reg(fa, f) {
+    fa.map(f)
+  }
+}
+
+///|
+/// Generic Rank-1 HKT mapper translating register handles inside any
+/// `RegFunctor` container `F[_]`.
+#graft.monomorph
+pub fn[F[_] : RegFunctor, A, B] remap_regs(fa : F[A], f : (A) -> B) -> F[B] {
+  F::map_reg(fa, f)
+}
+
+///|
+/// Associated-type trait binding an ISA's IR function, physical register type,
+/// register class enum, and calling convention ABI at the type level.
+pub(open) trait TargetIsa {
+  type Func
+  type PReg
+  type RegClass
+  type ABI
+  fn isa_name(self : Self) -> String
+  fn env_for(self : Self, abi : Self::ABI) -> @regalloc.MachineEnv
+  fn reg_class(self : Self, cls : Self::RegClass) -> @regalloc.RegClass
+  fn encode(self : Self, p : Self::PReg) -> @regalloc.PReg
+  fn decode(self : Self, p : @regalloc.PReg) -> Self::PReg
+  fn lower_func(self : Self, func : Self::Func) -> @regalloc.Program
+}
+
+///|
+/// ISA-typed register allocation result carrying decoded ISA-native `P`
+/// physical registers alongside the full `@regalloc.AllocOutput`.
+#derive(Eq, Debug)
+pub struct IsaAllocOutput[P] {
+  isa_name : String
+  output : @regalloc.AllocOutput
+  used_callee_saved : Array[P]
+  home_assignments : Array[RegAssignment[P]?]
+}
+
+///|
+pub fn[P] IsaAllocOutput::stats(
+  self : IsaAllocOutput[P],
+) -> @regalloc.AllocStats {
+  self.output.stats()
+}
+
+///|
+pub fn[P] IsaAllocOutput::total_spills(self : IsaAllocOutput[P]) -> Int32 {
+  self.output.total_spills()
+}
+
+///|
+pub fn[P] IsaAllocOutput::home_of(
+  self : IsaAllocOutput[P],
+  v : @regalloc.VReg,
+) -> RegAssignment[P]? {
+  if v.id >= 0 && v.id < self.home_assignments.length() {
+    self.home_assignments[v.id]
+  } else {
+    None
+  }
+}
+
+///|
+/// Builds an `IsaAllocOutput[P]` by decoding every `@regalloc.PReg` into `P`.
+pub fn[P] build_isa_output(
+  isa_name : String,
+  output : @regalloc.AllocOutput,
+  decode : (@regalloc.PReg) -> P,
+) -> IsaAllocOutput[P] {
+  let used_callee_saved = output.used_callee_saved.map(decode)
+  let home_assignments : Array[RegAssignment[P]?] = Array(
+    capacity=output.home_locs.length(),
+  )
+  let mut i = 0
+  while i < output.home_locs.length() {
+    let mapped = match output.home_locs[i] {
+      Some(Reg(p)) => Some(Phys(decode(p)))
+      Some(Stack(s)) => Some(Spill(s))
+      None => None
+    }
+    home_assignments.push(mapped)
+    i += 1
+  }
+  { isa_name, output, used_callee_saved, home_assignments, }
+}
+
+// Concrete Target ISA 1: x86-64 (System V AMD64 & Win64 ABIs)
+
+///|
+/// x86-64 calling convention ABI selecting exact caller/callee-saved register
+/// partitions (`SysV` vs `Win64`).
+#derive(Eq, Hash, Debug)
+pub(all) enum X86Abi {
+  SysV
+  Win64
+}
+
+///|
+/// x86-64 register class.
+#derive(Eq, Hash, Debug)
+pub(all) enum X86RegClass {
+  Gpr64
+  Fpr64
+  Vec256
+}
+
+///|
+/// Typed x86-64 physical machine register with exact hardware register encoding
+/// (`Gpr(0..15)` = `rax..r15`, `Xmm(0..15)`, `Ymm(0..15)`).
+#derive(Eq, Hash, Debug)
+pub(all) enum X86PReg {
+  Gpr(Int32)
+  Xmm(Int32)
+  Ymm(Int32)
+}
+
+///|
+pub fn X86PReg::rax() -> X86PReg {
+  Gpr(0)
+}
+
+///|
+pub fn X86PReg::rcx() -> X86PReg {
+  Gpr(1)
+}
+
+///|
+pub fn X86PReg::rdx() -> X86PReg {
+  Gpr(2)
+}
+
+///|
+pub fn X86PReg::rbx() -> X86PReg {
+  Gpr(3)
+}
+
+///|
+pub fn X86PReg::rsi() -> X86PReg {
+  Gpr(6)
+}
+
+///|
+pub fn X86PReg::rdi() -> X86PReg {
+  Gpr(7)
+}
+
+///|
+pub fn X86PReg::r8() -> X86PReg {
+  Gpr(8)
+}
+
+///|
+pub fn X86PReg::r9() -> X86PReg {
+  Gpr(9)
+}
+
+///|
+pub fn X86PReg::r10() -> X86PReg {
+  Gpr(10)
+}
+
+///|
+pub fn X86PReg::r11() -> X86PReg {
+  Gpr(11)
+}
+
+///|
+pub fn X86PReg::r12() -> X86PReg {
+  Gpr(12)
+}
+
+///|
+pub fn X86PReg::r13() -> X86PReg {
+  Gpr(13)
+}
+
+///|
+pub fn X86PReg::r14() -> X86PReg {
+  Gpr(14)
+}
+
+///|
+pub fn X86PReg::r15() -> X86PReg {
+  Gpr(15)
+}
+
+///|
+/// Formats an `X86PReg` using standard AT&T/Intel mnemonic names (`rax`, `xmm0`, `ymm0`).
+pub fn X86PReg::mnemonic(self : X86PReg) -> String {
+  match self {
+    Gpr(0) => "rax"
+    Gpr(1) => "rcx"
+    Gpr(2) => "rdx"
+    Gpr(3) => "rbx"
+    Gpr(4) => "rsp"
+    Gpr(5) => "rbp"
+    Gpr(6) => "rsi"
+    Gpr(7) => "rdi"
+    Gpr(n) => @fmt.format!("r{}", n)
+    Xmm(n) => @fmt.format!("xmm{}", n)
+    Ymm(n) => @fmt.format!("ymm{}", n)
+  }
+}
+
+///|
+/// Typed x86-64 SSA function wrapper passed into `X86_64Isa`.
+#derive(Eq, Debug)
+pub(all) struct X86Func {
+  name : String
+  program : @regalloc.Program
+}
+
+///|
+pub fn X86Func::new(name : String, program : @regalloc.Program) -> X86Func {
+  { name, program, }
+}
+
+///|
+/// x86-64 Target ISA descriptor (System V AMD64 + Win64 ABI; `r11` / `xmm15` / `ymm15`
+/// reserved as dedicated scratch registers; `rsp`/`rbp` excluded from allocatable pools).
+#valtype
+#derive(Eq, Debug)
+pub(all) struct X86_64Isa {}
+
+///|
+pub fn X86_64Isa::new() -> X86_64Isa {
+  X86_64Isa::{ }
+}
+
+///|
+pub fn X86_64Isa::env_for(
+  self : X86_64Isa,
+  abi : X86Abi,
+) -> @regalloc.MachineEnv {
+  ignore(self)
+  let pref_int : Array[@regalloc.PReg] = match abi {
+    SysV =>
+      [
+        @regalloc.PReg::int(0),
+        @regalloc.PReg::int(1),
+        @regalloc.PReg::int(2),
+        @regalloc.PReg::int(6),
+        @regalloc.PReg::int(7),
+        @regalloc.PReg::int(8),
+        @regalloc.PReg::int(9),
+        @regalloc.PReg::int(10),
+      ]
+    Win64 =>
+      [
+        @regalloc.PReg::int(0),
+        @regalloc.PReg::int(1),
+        @regalloc.PReg::int(2),
+        @regalloc.PReg::int(8),
+        @regalloc.PReg::int(9),
+        @regalloc.PReg::int(10),
+      ]
+  }
+  let non_pref_int : Array[@regalloc.PReg] = match abi {
+    SysV =>
+      [
+        @regalloc.PReg::int(3),
+        @regalloc.PReg::int(12),
+        @regalloc.PReg::int(13),
+        @regalloc.PReg::int(14),
+        @regalloc.PReg::int(15),
+      ]
+    Win64 =>
+      [
+        @regalloc.PReg::int(3),
+        @regalloc.PReg::int(6),
+        @regalloc.PReg::int(7),
+        @regalloc.PReg::int(12),
+        @regalloc.PReg::int(13),
+        @regalloc.PReg::int(14),
+        @regalloc.PReg::int(15),
+      ]
+  }
+  let pref_float : Array[@regalloc.PReg] = []
+  let non_pref_float : Array[@regalloc.PReg] = []
+  let caller_float : Array[@regalloc.PReg] = []
+  let mut fi = 0
+  while fi < 15 {
+    let reg = @regalloc.PReg::float(fi)
+    match abi {
+      SysV => {
+        pref_float.push(reg)
+        caller_float.push(reg)
+      }
+      Win64 =>
+        if fi < 6 {
+          pref_float.push(reg)
+          caller_float.push(reg)
+        } else {
+          non_pref_float.push(reg)
+        }
+    }
+    fi += 1
+  }
+  let pref_vec : Array[@regalloc.PReg] = []
+  let mut vi = 0
+  while vi < 15 {
+    pref_vec.push(@regalloc.PReg::vec(vi))
+    vi += 1
+  }
+  @regalloc.MachineEnv::new(
+    preferred_int=pref_int,
+    non_preferred_int=non_pref_int,
+    preferred_float=pref_float,
+    non_preferred_float=non_pref_float,
+    caller_saved_int=pref_int,
+    caller_saved_float=caller_float,
+    scratch_int=@regalloc.PReg::int(11),
+    scratch_float=@regalloc.PReg::float(15),
+    preferred_vec=pref_vec,
+    non_preferred_vec=[],
+    caller_saved_vec=pref_vec,
+    scratch_vec=@regalloc.PReg::vec(15),
+  )
+}
+
+///|
+pub fn X86_64Isa::decode(self : X86_64Isa, p : @regalloc.PReg) -> X86PReg {
+  ignore(self)
+  match p.class {
+    Int => Gpr(p.index)
+    Float => Xmm(p.index)
+    Vector => Ymm(p.index)
+  }
+}
+
+///|
+pub fn X86_64Isa::encode(self : X86_64Isa, p : X86PReg) -> @regalloc.PReg {
+  ignore(self)
+  match p {
+    Gpr(i) => @regalloc.PReg::int(i)
+    Xmm(i) => @regalloc.PReg::float(i)
+    Ymm(i) => @regalloc.PReg::vec(i)
+  }
+}
+
+///|
+pub fn X86_64Isa::reg_class(
+  self : X86_64Isa,
+  cls : X86RegClass,
+) -> @regalloc.RegClass {
+  ignore(self)
+  match cls {
+    Gpr64 => @regalloc.Int
+    Fpr64 => @regalloc.Float
+    Vec256 => @regalloc.Vector
+  }
+}
+
+///|
+pub fn X86_64Isa::isa_name(self : X86_64Isa) -> String {
+  ignore(self)
+  "x86_64"
+}
+
+///|
+pub fn X86_64Isa::lower_func(
+  self : X86_64Isa,
+  func : X86Func,
+) -> @regalloc.Program {
+  ignore(self)
+  func.program
+}
+
+///|
+pub impl TargetIsa for X86_64Isa {
+  type Func = X86Func
+  type PReg = X86PReg
+  type RegClass = X86RegClass
+  type ABI = X86Abi
+  fn isa_name(self) {
+    ignore(self)
+    "x86_64"
+  }
+  fn env_for(self, abi) {
+    self.env_for(abi)
+  }
+  fn reg_class(self, cls) {
+    self.reg_class(cls)
+  }
+  fn encode(self, p) {
+    self.encode(p)
+  }
+  fn decode(self, p) {
+    self.decode(p)
+  }
+  fn lower_func(self, func) {
+    ignore(self)
+    func.program
+  }
+}
+
+// Concrete Target ISA 2: AArch64 (AAPCS64 ABI)
+
+///|
+/// AArch64 calling convention ABI.
+#derive(Eq, Hash, Debug)
+pub(all) enum Arm64Abi {
+  Aapcs64
+}
+
+///|
+/// AArch64 register class.
+#derive(Eq, Hash, Debug)
+pub(all) enum Arm64RegClass {
+  XReg
+  DReg
+  QReg
+}
+
+///|
+/// Typed AArch64 physical register (`X(0..30)`, `D(0..31)`, `Q(0..31)`).
+#derive(Eq, Hash, Debug)
+pub(all) enum Arm64PReg {
+  X(Int32)
+  D(Int32)
+  Q(Int32)
+}
+
+///|
+pub fn Arm64PReg::mnemonic(self : Arm64PReg) -> String {
+  match self {
+    X(n) => @fmt.format!("x{}", n)
+    D(n) => @fmt.format!("d{}", n)
+    Q(n) => @fmt.format!("q{}", n)
+  }
+}
+
+///|
+/// Typed AArch64 SSA function wrapper passed into `AArch64Isa`.
+#derive(Eq, Debug)
+pub(all) struct Arm64Func {
+  name : String
+  program : @regalloc.Program
+}
+
+///|
+pub fn Arm64Func::new(name : String, program : @regalloc.Program) -> Arm64Func {
+  { name, program, }
+}
+
+///|
+/// AArch64 Target ISA descriptor (AAPCS64: `x0..x15` caller-saved, `x19..x28`
+/// callee-saved, `d0..d7` + `d16..d30` caller-saved, `d8..d15` callee-saved,
+/// `x16` / `d31` / `q31` dedicated scratch registers).
+#valtype
+#derive(Eq, Debug)
+pub(all) struct AArch64Isa {}
+
+///|
+pub fn AArch64Isa::new() -> AArch64Isa {
+  AArch64Isa::{ }
+}
+
+///|
+pub fn AArch64Isa::env_for(
+  self : AArch64Isa,
+  abi : Arm64Abi,
+) -> @regalloc.MachineEnv {
+  ignore(self)
+  ignore(abi)
+  let pref_int : Array[@regalloc.PReg] = []
+  let mut xi = 0
+  while xi < 16 {
+    pref_int.push(@regalloc.PReg::int(xi))
+    xi += 1
+  }
+  let non_pref_int : Array[@regalloc.PReg] = []
+  let mut xc = 19
+  while xc <= 28 {
+    non_pref_int.push(@regalloc.PReg::int(xc))
+    xc += 1
+  }
+  let pref_float : Array[@regalloc.PReg] = []
+  let non_pref_float : Array[@regalloc.PReg] = []
+  let mut di = 0
+  while di < 31 {
+    if di >= 8 && di <= 15 {
+      non_pref_float.push(@regalloc.PReg::float(di))
+    } else {
+      pref_float.push(@regalloc.PReg::float(di))
+    }
+    di += 1
+  }
+  let pref_vec : Array[@regalloc.PReg] = []
+  let mut qi = 0
+  while qi < 31 {
+    pref_vec.push(@regalloc.PReg::vec(qi))
+    qi += 1
+  }
+  @regalloc.MachineEnv::new(
+    preferred_int=pref_int,
+    non_preferred_int=non_pref_int,
+    preferred_float=pref_float,
+    non_preferred_float=non_pref_float,
+    caller_saved_int=pref_int,
+    caller_saved_float=pref_float,
+    scratch_int=@regalloc.PReg::int(16),
+    scratch_float=@regalloc.PReg::float(31),
+    preferred_vec=pref_vec,
+    non_preferred_vec=[],
+    caller_saved_vec=pref_vec,
+    scratch_vec=@regalloc.PReg::vec(31),
+  )
+}
+
+///|
+pub fn AArch64Isa::decode(self : AArch64Isa, p : @regalloc.PReg) -> Arm64PReg {
+  ignore(self)
+  match p.class {
+    Int => X(p.index)
+    Float => D(p.index)
+    Vector => Q(p.index)
+  }
+}
+
+///|
+pub fn AArch64Isa::encode(self : AArch64Isa, p : Arm64PReg) -> @regalloc.PReg {
+  ignore(self)
+  match p {
+    X(i) => @regalloc.PReg::int(i)
+    D(i) => @regalloc.PReg::float(i)
+    Q(i) => @regalloc.PReg::vec(i)
+  }
+}
+
+///|
+pub fn AArch64Isa::reg_class(
+  self : AArch64Isa,
+  cls : Arm64RegClass,
+) -> @regalloc.RegClass {
+  ignore(self)
+  match cls {
+    XReg => @regalloc.Int
+    DReg => @regalloc.Float
+    QReg => @regalloc.Vector
+  }
+}
+
+///|
+pub fn AArch64Isa::isa_name(self : AArch64Isa) -> String {
+  ignore(self)
+  "aarch64"
+}
+
+///|
+pub fn AArch64Isa::lower_func(
+  self : AArch64Isa,
+  func : Arm64Func,
+) -> @regalloc.Program {
+  ignore(self)
+  func.program
+}
+
+///|
+pub impl TargetIsa for AArch64Isa {
+  type Func = Arm64Func
+  type PReg = Arm64PReg
+  type RegClass = Arm64RegClass
+  type ABI = Arm64Abi
+  fn isa_name(self) {
+    ignore(self)
+    "aarch64"
+  }
+  fn env_for(self, abi) {
+    self.env_for(abi)
+  }
+  fn reg_class(self, cls) {
+    self.reg_class(cls)
+  }
+  fn encode(self, p) {
+    self.encode(p)
+  }
+  fn decode(self, p) {
+    self.decode(p)
+  }
+  fn lower_func(self, func) {
+    ignore(self)
+    func.program
+  }
+}
+
+///|
+/// Open associated-type generic register allocator for any `TargetIsa`
+/// implementation, monomorphized for `X86_64Isa`, `AArch64Isa`,
+/// and arbitrary user-defined `impl TargetIsa`.
+#graft.monomorph
+pub fn[I : TargetIsa] allocate_target(
+  isa : I,
+  abi : I::ABI,
+  func : I::Func,
+  verify_result~ : Bool = true,
+) -> IsaAllocOutput[I::PReg] raise @regalloc.RegAllocError {
+  let env = isa.env_for(abi)
+  let prog = isa.lower_func(func)
+  let out = if verify_result {
+    @regalloc.allocate_and_verify(prog, env)
+  } else {
+    @regalloc.allocate(prog, env)
+  }
+  build_isa_output(isa.isa_name(), out, fn(p) { isa.decode(p) })
+}
+
+///|
+/// Extracts the decoded ISA-native physical register assigned to operand
+/// `op_idx` of `block[inst_idx]`.
+#graft.monomorph
+pub fn[I : TargetIsa] inst_isa_preg(
+  isa : I,
+  res : IsaAllocOutput[I::PReg],
+  block : @regalloc.BlockId,
+  inst_idx : Int32,
+  op_idx : Int32,
+) -> I::PReg raise @regalloc.RegAllocError {
+  let p = res.output.inst_reg(block, inst_idx, op_idx)
+  isa.decode(p)
+}

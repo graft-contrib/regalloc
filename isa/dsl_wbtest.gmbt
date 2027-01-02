@@ -1,0 +1,110 @@
+///|
+/// Whitebox tests verifying the `using` / `given` bank-typed SSA IR builder DSL
+/// together with `allocate_isa`, `allocate_banked_row`, and `@regalloc.verify`.
+fn build_dsl_loop_program() -> (
+  @regalloc.Program,
+  @regalloc.BlockId,
+  @regalloc.BlockId,
+) raise @regalloc.RegAllocError {
+  given ir : TypedIrBuilder = TypedIrBuilder::new()
+  let entry = new_block()
+  let hdr = new_loop_block(1)
+  let exit_blk = new_block()
+
+  let init_g : TypedVReg[GprBank] = new_vreg()
+  let gc_ref : TypedVReg[GprBank] = new_gc_gpr()
+  let init_f : TypedVReg[FprBank] = new_vreg()
+  let init_v : TypedVReg[VecBank] = new_vreg()
+  let remat_c : TypedVReg[GprBank] = new_remat()
+
+  let acc_g : TypedVReg[GprBank] = add_param(hdr)
+  let acc_f : TypedVReg[FprBank] = add_param(hdr)
+  let next_g : TypedVReg[GprBank] = new_vreg()
+  let next_f : TypedVReg[FprBank] = new_vreg()
+  let call_ret : TypedVReg[GprBank] = new_vreg()
+
+  // Entry block with ambient `given blk = entry`
+  {
+    given blk : @regalloc.BlockId = entry
+    let _ = emit_ops(
+      [
+        def_reg(init_g),
+        def_reg(gc_ref),
+        def_reg(init_f),
+        def_reg(init_v),
+        def_reg(remat_c),
+      ],
+    )
+    branch_args(hdr, [init_g.erased(), init_f.erased()])
+  }
+
+  // Loop header with ambient `given blk = hdr`
+  {
+    given blk : @regalloc.BlockId = hdr
+    let _ = emit_ops([use_reg(acc_g), use_reg(remat_c), def_reuse(next_g, 0)])
+    let sp_idx = emit_call_safepoint(
+      [use_reg(acc_f), use_reg(init_v), def_fixed(call_ret, TypedPReg::new(0))],
+    )
+    snapshot(sp_idx, [next_g.erased(), gc_ref.erased()])
+    let _ = emit_ops([use_reg(acc_f), def_reuse(next_f, 0)])
+    branch_args(hdr, [next_g.erased(), next_f.erased()])
+    branch_to(exit_blk)
+  }
+
+  // Exit block with ambient `given blk = exit_blk`
+  {
+    given blk : @regalloc.BlockId = exit_blk
+    let _ = emit_ops(
+      [
+        use_reg(gc_ref),
+        use_reg(next_g),
+        use_reg(next_f),
+        use_reg(init_v),
+        use_reg(call_ret),
+      ],
+    )
+  }
+
+  (build_program(), hdr, exit_blk)
+}
+
+///|
+test "using/given TypedIrBuilder DSL allocates and verifies across x86-64 and AArch64 bank rows" {
+  let (prog, hdr, exit_blk) = build_dsl_loop_program()
+  let x86_row = x86_64_bank_row(@abi.Win64)
+  let x86_res = allocate_banked_row[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  )](x86_row, prog)
+  assert_eq(x86_res.counts.gpr, 13)
+  assert_eq(x86_res.counts.fpr, 15)
+  assert_eq(x86_res.counts.vec, 15)
+  assert_eq(x86_res.spills.gpr, 0)
+  assert_eq(x86_res.spills.fpr, 0)
+  assert_eq(x86_res.spills.vec, 1)
+  assert_eq(x86_res.output.safepoints.length(), 1)
+
+  let call_ret : TypedPReg[GprBank] = inst_typed_reg(x86_res.output, hdr, 1, 2)
+  assert_eq(call_ret.index, 0)
+
+  let arm_row = aarch64_bank_row(@abi.Aapcs64)
+  let arm_res = allocate_banked_row[#(
+    gpr : BankConfig[GprBank],
+    fpr : BankConfig[FprBank],
+    vec : BankConfig[VecBank],
+  )](arm_row, prog)
+  assert_eq(arm_res.counts.gpr, 26)
+  assert_eq(arm_res.counts.fpr, 31)
+  assert_eq(arm_res.counts.vec, 31)
+  assert_eq(arm_res.spills.gpr, 0)
+  assert_eq(arm_res.spills.fpr, 0)
+  assert_eq(arm_res.spills.vec, 1)
+  let exit_v : TypedPReg[VecBank] = inst_typed_reg(
+    arm_res.output,
+    exit_blk,
+    0,
+    3,
+  )
+  assert_eq(exit_v.erased().class, @regalloc.Vector)
+}

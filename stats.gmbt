@@ -1,0 +1,225 @@
+///|
+/// Summary metrics describing a completed register allocation.
+#valtype
+#derive(Eq, Debug)
+pub struct AllocStats {
+  num_vregs : Int32
+  num_reg_homes : Int32
+  num_stack_homes : Int32
+  num_int_spills : Int32
+  num_float_spills : Int32
+  num_vec_spills : Int32
+  num_edits : Int32
+  num_remats : Int32
+  num_splits : Int32
+  num_edge_moves : Int32
+  num_callee_saved : Int32
+}
+
+///|
+fn format_alloc_stats(s : AllocStats) -> String {
+  @fmt.format!(
+    "AllocStats(vregs={}, reg={}, stack={}, int_spills={}, float_spills={}, vec_spills={}, edits={}, remats={}, splits={}, edge_moves={}, callee_saved={})",
+    s.num_vregs,
+    s.num_reg_homes,
+    s.num_stack_homes,
+    s.num_int_spills,
+    s.num_float_spills,
+    s.num_vec_spills,
+    s.num_edits,
+    s.num_remats,
+    s.num_splits,
+    s.num_edge_moves,
+    s.num_callee_saved,
+  )
+}
+
+///|
+pub impl Show for AllocStats with fn output(self, logger) {
+  logger.write_string(format_alloc_stats(self))
+}
+
+///|
+pub extend AllocStats with Eq::{equal}
+
+///|
+pub extend AllocStats with Show::{to_string}
+
+///|
+fn check_output_block(block : BlockId) using (
+  out : AllocOutput,
+) -> Int32 raise RegAllocError {
+  if block.id < 0 || block.id >= out.block_inst_allocs.length() {
+    raise InvalidProgram(@fmt.format!("block id out of range: {}", block.id))
+  }
+  out.block_inst_allocs[block.id].length()
+}
+
+///|
+fn count_homes(home_locs : Array[Allocation?]) -> (Int32, Int32) {
+  let mut regs = 0
+  let mut stacks = 0
+  for h in home_locs {
+    match h {
+      Some(Reg(_)) => regs += 1
+      Some(Stack(_)) => stacks += 1
+      None => ()
+    }
+  }
+  (regs, stacks)
+}
+
+///|
+/// Returns summary statistics for this allocation output.
+pub fn AllocOutput::stats(self : AllocOutput) -> AllocStats {
+  let (regs, stacks) = self.home_locs |> count_homes
+  let mut edits = 0
+  let mut bi = 0
+  while bi < self.block_edits.length() {
+    edits += self.block_edits[bi].length()
+    bi += 1
+  }
+  let mut remats = 0
+  let mut ri = 0
+  while ri < self.block_remats.length() {
+    remats += self.block_remats[ri].length()
+    ri += 1
+  }
+  let mut edge_moves = 0
+  let mut eb = 0
+  while eb < self.edge_moves.length() {
+    let blk_edges = self.edge_moves[eb]
+    let mut ei = 0
+    while ei < blk_edges.length() {
+      edge_moves += blk_edges[ei].length()
+      ei += 1
+    }
+    eb += 1
+  }
+  {
+    num_vregs: self.home_locs.length(),
+    num_reg_homes: regs,
+    num_stack_homes: stacks,
+    num_int_spills: self.num_int_spills,
+    num_float_spills: self.num_float_spills,
+    num_vec_spills: self.num_vec_spills,
+    num_edits: edits,
+    num_remats: remats,
+    num_splits: self.num_splits,
+    num_edge_moves: edge_moves,
+    num_callee_saved: self.used_callee_saved.length(),
+  }
+}
+
+///|
+/// Groups `block`'s rematerializations by instruction index.
+pub fn AllocOutput::remats_by_inst(
+  self : AllocOutput,
+  block : BlockId,
+) -> Array[Array[(VReg, PReg)]] raise RegAllocError {
+  given out : AllocOutput = self
+  let n = check_output_block(block)
+  let by_inst : Array[Array[(VReg, PReg)]] = Array(capacity=n)
+  let mut k = 0
+  while k < n {
+    by_inst.push([])
+    k += 1
+  }
+  let entries = self.block_remats[block.id]
+  let mut ei = 0
+  while ei < entries.length() {
+    let entry = entries[ei]
+    if entry.0 is Before(idx) && idx >= 0 && idx < n {
+      by_inst[idx].push((entry.1, entry.2))
+    }
+    ei += 1
+  }
+  by_inst
+}
+
+///|
+/// Groups `block`'s edits into `(before, after)` arrays indexed by instruction index.
+pub fn AllocOutput::edits_by_inst(self : AllocOutput, block : BlockId) -> (
+  Array[Array[Edit]],
+  Array[Array[Edit]],
+) raise RegAllocError {
+  given out : AllocOutput = self
+  let n = check_output_block(block)
+  let before : Array[Array[Edit]] = Array(capacity=n)
+  let after : Array[Array[Edit]] = Array(capacity=n)
+  let mut k = 0
+  while k < n {
+    before.push([])
+    after.push([])
+    k += 1
+  }
+  let entries = self.block_edits[block.id]
+  let mut ei = 0
+  while ei < entries.length() {
+    let entry = entries[ei]
+    match entry.0 {
+      Before(idx) => if idx >= 0 && idx < n { before[idx].push(entry.1) }
+      After(idx) => if idx >= 0 && idx < n { after[idx].push(entry.1) }
+    }
+    ei += 1
+  }
+  (before, after)
+}
+
+///|
+/// Allocates `prog` and immediately validates the result with `verify`.
+pub fn allocate_and_verify(
+  prog : Program,
+  env : MachineEnv,
+) -> AllocOutput raise RegAllocError {
+  let out = allocate(prog, env)
+  verify(prog, env, out)
+  out
+}
+
+///|
+/// Returns the physical register assigned to operand `op_idx` of `block[inst_idx]`.
+pub fn AllocOutput::inst_reg(
+  self : AllocOutput,
+  block : BlockId,
+  inst_idx : Int32,
+  op_idx : Int32,
+) -> PReg raise RegAllocError {
+  given out : AllocOutput = self
+  let n = check_output_block(block)
+  if inst_idx < 0 || inst_idx >= n {
+    raise InvalidProgram(@fmt.format!("inst_idx out of range: {}", inst_idx))
+  }
+  let ops = self.block_inst_allocs[block.id][inst_idx]
+  if op_idx < 0 || op_idx >= ops.length() {
+    raise InvalidProgram(@fmt.format!("op_idx out of range: {}", op_idx))
+  }
+  match ops[op_idx] {
+    Reg(p) => p
+    Stack(_) =>
+      raise InvalidProgram(
+        @fmt.format!(
+          "operand {} in block {} at inst {} is not in a register",
+          op_idx,
+          block.id,
+          inst_idx,
+        ),
+      )
+  }
+}
+
+///|
+/// Returns the home allocation assigned to `v`, if `v` is live anywhere.
+pub fn AllocOutput::home_of(self : AllocOutput, v : VReg) -> Allocation? {
+  if v.id >= 0 && v.id < self.home_locs.length() {
+    self.home_locs[v.id]
+  } else {
+    None
+  }
+}
+
+///|
+/// Total number of stack spill slots allocated across integer, float, and vector banks.
+pub fn AllocOutput::total_spills(self : AllocOutput) -> Int32 {
+  self.num_int_spills + self.num_float_spills + self.num_vec_spills
+}

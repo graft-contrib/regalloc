@@ -1,0 +1,278 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/regalloc"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn allocate(Program, MachineEnv) -> AllocOutput raise RegAllocError
+
+pub fn allocate_and_verify(Program, MachineEnv) -> AllocOutput raise RegAllocError
+
+pub fn[F : Function] allocate_func(F, MachineEnv) -> AllocOutput raise RegAllocError
+
+pub fn[F : Function] allocate_func_and_verify(F, MachineEnv) -> AllocOutput raise RegAllocError
+
+pub fn format_alloc(Program, AllocOutput) -> String
+
+pub fn format_program(Program) -> String
+
+pub fn[F : Function] program_from_function(F) -> Program
+
+pub fn resolve_parallel_moves(Array[(Allocation, Allocation)], PReg, PReg, scratch_vec? : PReg) -> Array[Edit]
+
+pub fn resolve_parallel_moves_checked(Array[(Allocation, Allocation)], PReg, PReg, scratch_vec? : PReg) -> Array[Edit] raise RegAllocError
+
+pub fn verify(Program, MachineEnv, AllocOutput) -> Unit raise RegAllocError
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror RegAllocError {
+  InvalidProgram(String)
+  OutOfRegisters(String)
+  VerificationFailed(String)
+}
+pub fn RegAllocError::message(Self) -> String
+pub fn RegAllocError::to_string(Self) -> String
+pub impl Show for RegAllocError
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub struct AllocOutput {
+  block_inst_allocs : Array[Array[Array[Allocation]]]
+  block_edits : Array[Array[(EditPoint, Edit)]]
+  block_remats : Array[Array[(EditPoint, VReg, PReg)]]
+  edge_moves : Array[Array[Array[Edit]]]
+  snapshot_locs : Array[Array[(VReg, Allocation)]]
+  safepoints : Array[SafepointMap]
+  home_locs : Array[Allocation?]
+  num_int_spills : Int32
+  num_float_spills : Int32
+  num_vec_spills : Int32
+  num_splits : Int32
+  used_callee_saved : Array[PReg]
+}
+pub fn AllocOutput::edits_by_inst(Self, BlockId) -> (Array[Array[Edit]], Array[Array[Edit]]) raise RegAllocError
+pub fn AllocOutput::home_of(Self, VReg) -> Allocation?
+pub fn AllocOutput::inst_reg(Self, BlockId, Int32, Int32) -> PReg raise RegAllocError
+pub fn AllocOutput::remats_by_inst(Self, BlockId) -> Array[Array[(VReg, PReg)]] raise RegAllocError
+pub fn AllocOutput::stats(Self) -> AllocStats
+pub fn AllocOutput::total_spills(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub struct AllocStats {
+  num_vregs : Int32
+  num_reg_homes : Int32
+  num_stack_homes : Int32
+  num_int_spills : Int32
+  num_float_spills : Int32
+  num_vec_spills : Int32
+  num_edits : Int32
+  num_remats : Int32
+  num_splits : Int32
+  num_edge_moves : Int32
+  num_callee_saved : Int32
+}
+pub fn AllocStats::equal(Self, Self) -> Bool
+pub fn AllocStats::to_string(Self) -> String
+pub impl Show for AllocStats
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum Allocation {
+  Reg(PReg)
+  Stack(SpillSlot)
+}
+pub fn Allocation::class(Self) -> RegClass
+pub fn Allocation::is_reg(Self) -> Bool
+pub fn Allocation::is_stack(Self) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub struct Block {
+  params : Array[VReg]
+  insts : Array[Inst]
+  succs : Array[BranchTarget]
+  loop_depth : Int32
+}
+pub fn Block::new(params? : Array[VReg], insts~ : Array[Inst], succs? : Array[BranchTarget], loop_depth? : Int32) -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct BlockId {
+  id : Int32
+}
+pub fn BlockId::new(Int32) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct BranchTarget {
+  block : BlockId
+  args : Array[VReg]
+}
+pub fn BranchTarget::new(BlockId, args? : Array[VReg]) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Constraint {
+  AnyReg
+  Any
+  FixedReg(PReg)
+  ReuseInput(Int32)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Edit {
+  Move(Allocation, Allocation)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum EditPoint {
+  Before(Int32)
+  After(Int32)
+}
+
+#derive(Eq, @debug.Debug)
+pub struct Inst {
+  operands : Array[Operand]
+  is_call : Bool
+  is_safepoint : Bool
+}
+pub fn Inst::new(Array[Operand], is_call? : Bool, is_safepoint? : Bool) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct MachineEnv {
+  preferred_int : Array[PReg]
+  non_preferred_int : Array[PReg]
+  preferred_float : Array[PReg]
+  non_preferred_float : Array[PReg]
+  preferred_vec : Array[PReg]
+  non_preferred_vec : Array[PReg]
+  caller_saved_int : Array[PReg]
+  caller_saved_float : Array[PReg]
+  caller_saved_vec : Array[PReg]
+  scratch_int : PReg
+  scratch_float : PReg
+  scratch_vec : PReg
+}
+pub fn MachineEnv::callee_saved_float(Self) -> Array[PReg]
+pub fn MachineEnv::callee_saved_int(Self) -> Array[PReg]
+pub fn MachineEnv::callee_saved_vec(Self) -> Array[PReg]
+pub fn MachineEnv::new(preferred_int~ : Array[PReg], non_preferred_int~ : Array[PReg], preferred_float~ : Array[PReg], non_preferred_float~ : Array[PReg], caller_saved_int~ : Array[PReg], caller_saved_float~ : Array[PReg], scratch_int~ : PReg, scratch_float~ : PReg, preferred_vec? : Array[PReg], non_preferred_vec? : Array[PReg], caller_saved_vec? : Array[PReg], scratch_vec? : PReg) -> Self
+pub fn MachineEnv::total_float_regs(Self) -> Int32
+pub fn MachineEnv::total_int_regs(Self) -> Int32
+pub fn MachineEnv::total_vec_regs(Self) -> Int32
+pub fn MachineEnv::validate(Self) -> Unit raise RegAllocError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Operand {
+  Use(VReg, Constraint)
+  Def(VReg, Constraint)
+  EarlyDef(VReg, Constraint)
+  Temp(RegClass)
+  Clobber(PReg)
+}
+pub fn Operand::def_any(VReg) -> Self
+pub fn Operand::def_any_loc(VReg) -> Self
+pub fn Operand::def_fixed(VReg, PReg) -> Self
+pub fn Operand::def_reuse(VReg, Int32) -> Self
+pub fn Operand::early_def_any(VReg) -> Self
+pub fn Operand::early_def_fixed(VReg, PReg) -> Self
+pub fn Operand::use_any(VReg) -> Self
+pub fn Operand::use_any_loc(VReg) -> Self
+pub fn Operand::use_fixed(VReg, PReg) -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct PReg {
+  class : RegClass
+  index : Int32
+}
+pub fn PReg::float(Int32) -> Self
+pub fn PReg::int(Int32) -> Self
+pub fn PReg::new(RegClass, Int32) -> Self
+pub fn PReg::vec(Int32) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Program {
+  num_vregs : Int32
+  vreg_classes : Array[RegClass]
+  blocks : Array[Block]
+  entry : BlockId
+  snapshots : Array[(BlockId, SnapshotReq)]
+  remat_vregs : Array[VReg]
+  gc_vregs : Array[VReg]
+}
+pub fn Program::new(num_vregs~ : Int32, vreg_classes~ : Array[RegClass], blocks~ : Array[Block], entry? : BlockId, snapshots? : Array[(BlockId, SnapshotReq)], remat_vregs? : Array[VReg], gc_vregs? : Array[VReg]) -> Self
+pub impl Function for Program
+
+type ProgramBuilder
+pub fn ProgramBuilder::add_block_param(Self, BlockId, RegClass) -> VReg raise RegAllocError
+pub fn ProgramBuilder::add_snapshot(Self, BlockId, Int32, Array[VReg]) -> Unit raise RegAllocError
+pub fn ProgramBuilder::branch(Self, BlockId, BlockId, args? : Array[VReg]) -> Unit raise RegAllocError
+pub fn ProgramBuilder::build(Self) -> Program
+pub fn ProgramBuilder::emit(Self, BlockId, Array[Operand], is_call? : Bool, is_safepoint? : Bool) -> Int32 raise RegAllocError
+pub fn ProgramBuilder::mark_gc(Self, VReg) -> Unit
+pub fn ProgramBuilder::mark_remat(Self, VReg) -> Unit
+pub fn ProgramBuilder::new() -> Self
+pub fn ProgramBuilder::new_block(Self, params? : Array[VReg], loop_depth? : Int32) -> BlockId
+pub fn ProgramBuilder::new_float(Self) -> VReg
+pub fn ProgramBuilder::new_gc_int(Self) -> VReg
+pub fn ProgramBuilder::new_int(Self) -> VReg
+pub fn ProgramBuilder::new_remat_float(Self) -> VReg
+pub fn ProgramBuilder::new_remat_int(Self) -> VReg
+pub fn ProgramBuilder::new_remat_vec(Self) -> VReg
+pub fn ProgramBuilder::new_vec(Self) -> VReg
+pub fn ProgramBuilder::new_vreg(Self, RegClass) -> VReg
+pub fn ProgramBuilder::set_entry(Self, BlockId) -> Unit raise RegAllocError
+
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum RegClass {
+  Int
+  Float
+  Vector
+}
+
+#derive(Eq, @debug.Debug)
+pub struct SafepointMap {
+  block : BlockId
+  inst_idx : Int32
+  live_regs : Array[PReg]
+  live_slots : Array[SpillSlot]
+}
+
+#derive(Eq, @debug.Debug)
+pub struct SnapshotReq {
+  inst_idx : Int32
+  live : Array[VReg]
+}
+pub fn SnapshotReq::new(Int32, Array[VReg]) -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct SpillSlot {
+  index : Int32
+  class : RegClass
+}
+pub fn SpillSlot::new(Int32, RegClass) -> Self
+
+#derive(Eq, Hash, @debug.Debug)
+pub struct VReg {
+  id : Int32
+  class : RegClass
+}
+pub fn VReg::float(Int32) -> Self
+pub fn VReg::int(Int32) -> Self
+pub fn VReg::new(Int32, RegClass) -> Self
+pub fn VReg::vec(Int32) -> Self
+
+// Type aliases
+
+// Traits
+pub(open) trait Function {
+  fn num_vregs(Self) -> Int32
+  fn vreg_class(Self, VReg) -> RegClass
+  fn num_blocks(Self) -> Int32
+  fn entry_block(Self) -> BlockId
+  fn block_params(Self, BlockId) -> Array[VReg]
+  fn block_insts(Self, BlockId) -> Array[Inst]
+  fn block_succs(Self, BlockId) -> Array[BranchTarget]
+  fn block_loop_depth(Self, BlockId) -> Int32 = _
+  fn snapshots(Self) -> Array[(BlockId, SnapshotReq)] = _
+  fn remat_vregs(Self) -> Array[VReg] = _
+  fn gc_vregs(Self) -> Array[VReg] = _
+}

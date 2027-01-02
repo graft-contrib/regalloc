@@ -1,0 +1,546 @@
+///|
+priv struct RegTable {
+  all_int : Array[PReg]
+  all_float : Array[PReg]
+  all_vec : Array[PReg]
+  reg_slot : Map[PReg, Int32]
+  mut num_slots : Int32
+  used_callee : Array[PReg]
+  env : MachineEnv
+}
+
+///|
+fn RegTable::new(env : MachineEnv) -> RegTable {
+  given e : MachineEnv = env
+  {
+    all_int: all_regs_for(.Int),
+    all_float: all_regs_for(.Float),
+    all_vec: all_regs_for(.Vector),
+    reg_slot: Map([]),
+    num_slots: 0,
+    used_callee: [],
+    env,
+  }
+}
+
+///|
+fn RegTable::pool_for(self : RegTable, cls : RegClass) -> Array[PReg] {
+  match cls {
+    Int => self.all_int
+    Float => self.all_float
+    Vector => self.all_vec
+  }
+}
+
+///|
+fn RegTable::ensure_slot(self : RegTable, p : PReg) -> Int32 {
+  match self.reg_slot.get(p) {
+    Some(s) => s
+    None => {
+      let s = self.num_slots
+      self.reg_slot[p] = s
+      self.num_slots += 1
+      s
+    }
+  }
+}
+
+///|
+fn RegTable::record_callee(self : RegTable, p : PReg) -> Unit {
+  given env : MachineEnv = self.env
+  if !is_caller_saved(p) && !is_scratch(p) && !self.used_callee.contains(p) {
+    self.used_callee.push(p)
+  }
+}
+
+///|
+fn is_caller_saved(p : PReg) using (env : MachineEnv) -> Bool {
+  match p.class {
+    Int => env.caller_saved_int.contains(p)
+    Float => env.caller_saved_float.contains(p)
+    Vector => env.caller_saved_vec.contains(p)
+  }
+}
+
+///|
+fn all_regs_for(cls : RegClass) using (env : MachineEnv) -> Array[PReg] {
+  let out : Array[PReg] = []
+  let (pref, non_pref) = match cls {
+    Int => (env.preferred_int, env.non_preferred_int)
+    Float => (env.preferred_float, env.non_preferred_float)
+    Vector => (env.preferred_vec, env.non_preferred_vec)
+  }
+  let mut i = 0
+  while i < pref.length() {
+    out.push(pref[i])
+    i += 1
+  }
+  let mut j = 0
+  while j < non_pref.length() {
+    out.push(non_pref[j])
+    j += 1
+  }
+  out
+}
+
+///|
+fn candidate_regs(iv : LiveInterval) using (env : MachineEnv) -> Array[PReg] {
+  let out : Array[PReg] = []
+  let (pref, non_pref) = match iv.vreg.class {
+    Int => (env.preferred_int, env.non_preferred_int)
+    Float => (env.preferred_float, env.non_preferred_float)
+    Vector => (env.preferred_vec, env.non_preferred_vec)
+  }
+  if iv.crosses_call {
+    let mut ni = 0
+    while ni < non_pref.length() {
+      let p = non_pref[ni]
+      if !is_caller_saved(p) {
+        out.push(p)
+      }
+      ni += 1
+    }
+    let mut pi = 0
+    while pi < pref.length() {
+      let p = pref[pi]
+      if !is_caller_saved(p) {
+        out.push(p)
+      }
+      pi += 1
+    }
+    if out.is_empty() &&
+      !iv.early_def_on_call &&
+      iv.spill_weight > 2L * iv.call_cross_weight {
+      let mut ci = 0
+      while ci < pref.length() {
+        let p = pref[ci]
+        if is_caller_saved(p) {
+          out.push(p)
+        }
+        ci += 1
+      }
+      let mut cni = 0
+      while cni < non_pref.length() {
+        let p = non_pref[cni]
+        if is_caller_saved(p) {
+          out.push(p)
+        }
+        cni += 1
+      }
+    }
+  } else {
+    let mut pi = 0
+    while pi < pref.length() {
+      out.push(pref[pi])
+      pi += 1
+    }
+    let mut ni = 0
+    while ni < non_pref.length() {
+      out.push(non_pref[ni])
+      ni += 1
+    }
+  }
+  out
+}
+
+///|
+/// Hole-aware spill-slot packing: reuses a slot whenever the new interval's
+/// live segments do not intersect any interval already assigned to that slot.
+fn alloc_spill_slot(
+  slot_ranges : Array[Array[Array[(Int32, Int32)]]],
+  new_ranges : Array[(Int32, Int32)],
+  cls : RegClass,
+) -> SpillSlot {
+  for idx in 0..<slot_ranges.length() {
+    let occupants = slot_ranges[idx]
+    let mut clash = false
+    for occ in occupants {
+      if ranges_intersect(occ, new_ranges) {
+        clash = true
+        break
+      }
+    }
+    if !clash {
+      occupants.push(new_ranges)
+      return SpillSlot::new(idx, cls)
+    }
+  }
+  let idx = slot_ranges.length()
+  slot_ranges.push([new_ranges])
+  SpillSlot::new(idx, cls)
+}
+
+///|
+/// Allocates physical registers and spill slots for a general SSA-with-block-params
+/// `Program` using hole-aware linear scan, loop-depth-weighted Belady eviction,
+/// rematerialization, live-range splitting (natural-loop-invariant promotion and
+/// intra-block local promotion), coalescing hints, hole-aware spill packing,
+/// per-edge parallel-move resolution, and per-block sweep-line operand legalization.
+pub fn allocate(
+  prog : Program,
+  env : MachineEnv,
+) -> AllocOutput raise RegAllocError {
+  given prog : Program = prog
+  given env : MachineEnv = env
+  validate_program()
+  let df = compute_dataflow()
+  given df : LivenessInfo = df
+  if !df.live_in[prog.entry.id].is_empty() {
+    let undef = df.live_in[prog.entry.id].to_list(prog.num_vregs)
+    raise InvalidProgram(
+      @fmt.format!("undefined vreg live at CFG entry: v{}", undef[0]),
+    )
+  }
+  let intervals = compute_intervals()
+  let nv = prog.num_vregs
+  let nb = prog.blocks.length()
+  let homes : Array[Allocation?] = Array::make(nv, None)
+  let is_remat_spilled = Array::make(nv, false)
+  let regs = RegTable::new(env)
+  given regs : RegTable = regs
+  let mut i_p = 0
+  while i_p < regs.all_int.length() {
+    let _ = regs.ensure_slot(regs.all_int[i_p])
+    i_p += 1
+  }
+  let mut f_p = 0
+  while f_p < regs.all_float.length() {
+    let _ = regs.ensure_slot(regs.all_float[f_p])
+    f_p += 1
+  }
+  let mut v_p = 0
+  while v_p < regs.all_vec.length() {
+    let _ = regs.ensure_slot(regs.all_vec[v_p])
+    v_p += 1
+  }
+  let mut rpi = 0
+  while rpi < df.rpo.length() {
+    let b = df.rpo[rpi]
+    let insts = prog.blocks[b].insts
+    let mut ii = 0
+    while ii < insts.length() {
+      let ops = insts[ii].operands
+      let mut oj = 0
+      while oj < ops.length() {
+        match ops[oj] {
+          Use(_, FixedReg(p)) => { let _ = regs.ensure_slot(p) }
+          Def(_, FixedReg(p)) => { let _ = regs.ensure_slot(p) }
+          EarlyDef(_, FixedReg(p)) => { let _ = regs.ensure_slot(p) }
+          Clobber(p) => { let _ = regs.ensure_slot(p) }
+          _ => ()
+        }
+        oj += 1
+      }
+      ii += 1
+    }
+    rpi += 1
+  }
+
+  let order : Array[Int32] = []
+  let mut vi = 0
+  while vi < nv {
+    if !intervals[vi].ranges.is_empty() {
+      order.push(vi)
+    }
+    vi += 1
+  }
+  order.sort_by(
+    fn(a, b) {
+      let ia = intervals[a]
+      let ib = intervals[b]
+      let sa = ia.ranges[0].0
+      let sb = ib.ranges[0].0
+      if sa != sb {
+        sa.compare(sb)
+      } else if ia.spill_weight != ib.spill_weight {
+        ib.spill_weight.compare(ia.spill_weight)
+      } else {
+        ib.ranges[ib.ranges.length() - 1].1.compare(
+          ia.ranges[ia.ranges.length() - 1].1,
+        )
+      }
+    },
+  )
+
+  let int_slot_ranges : Array[Array[Array[(Int32, Int32)]]] = []
+  let float_slot_ranges : Array[Array[Array[(Int32, Int32)]]] = []
+  let vec_slot_ranges : Array[Array[Array[(Int32, Int32)]]] = []
+  let do_spill = fn(vid : Int32) -> SpillSlot {
+    let iv = intervals[vid]
+    match iv.vreg.class {
+      Int => alloc_spill_slot(int_slot_ranges, iv.ranges, Int)
+      Float => alloc_spill_slot(float_slot_ranges, iv.ranges, Float)
+      Vector => alloc_spill_slot(vec_slot_ranges, iv.ranges, Vector)
+    }
+  }
+
+  // Per-register occupant lists for fast hole-aware overlap checks & eviction.
+  let reg_occupants : Array[Array[Int32]] = Array(capacity=regs.num_slots)
+  let mut si = 0
+  while si < regs.num_slots {
+    reg_occupants.push([])
+    si += 1
+  }
+  let reg_conflicts_with = fn(
+    p : PReg,
+    ranges : Array[(Int32, Int32)],
+    cur_start : Int32,
+  ) -> Bool {
+    let slot = regs.ensure_slot(p)
+    let list = reg_occupants[slot]
+    let mut k = 0
+    while k < list.length() {
+      let avid = list[k]
+      let ars = intervals[avid].ranges
+      if ars[ars.length() - 1].1 < cur_start {
+        let _ = list.remove(k)
+        continue
+      }
+      if ranges_intersect(ars, ranges) {
+        return true
+      }
+      k += 1
+    }
+    false
+  }
+
+  let mut oi = 0
+  while oi < order.length() {
+    let vid = order[oi]
+    oi += 1
+    let iv = intervals[vid]
+    let cur_start = iv.ranges[0].0
+    let cands = candidate_regs(iv)
+    let mut chosen : PReg? = None
+
+    // Highest-weight coalesce peer whose register is free across all segments.
+    let mut cpi = 0
+    while cpi < iv.coalesce_peers.length() {
+      let peer_pair = iv.coalesce_peers[cpi]
+      if homes[peer_pair.0] is Some(Reg(pr)) &&
+        cands.contains(pr) &&
+        !reg_conflicts_with(pr, iv.ranges, cur_start) {
+        chosen = Some(pr)
+        break
+      }
+      cpi += 1
+    }
+    // Explicit FixedReg hint.
+    if chosen is None {
+      if iv.fixed_hint is Some(hint) &&
+        cands.contains(hint) &&
+        !reg_conflicts_with(hint, iv.ranges, cur_start) {
+        chosen = Some(hint)
+      }
+    }
+    // First available candidate register.
+    if chosen is None {
+      let mut ci = 0
+      while ci < cands.length() {
+        let p = cands[ci]
+        if !reg_conflicts_with(p, iv.ranges, cur_start) {
+          chosen = Some(p)
+          break
+        }
+        ci += 1
+      }
+    }
+
+    match chosen {
+      Some(p) => {
+        homes[vid] = Some(Reg(p))
+        regs.record_callee(p)
+        reg_occupants[regs.ensure_slot(p)].push(vid)
+      }
+      None => {
+        // Weighted Belady eviction across per-register occupant lists.
+        let iv_nu = next_use_after(iv.use_positions, cur_start)
+        let mut best : #(
+          reg : PReg?,
+          all_remat : Bool,
+          weight : Int64,
+          next_use : Int32,
+        ) = #(
+          reg = None,
+          all_remat = false,
+          weight = iv.spill_weight,
+          next_use = iv_nu,
+        )
+        let mut ci = 0
+        while ci < cands.length() {
+          let p = cands[ci]
+          ci += 1
+          let list = reg_occupants[regs.ensure_slot(p)]
+          let mut total_w = 0L
+          let mut min_nu = 0x7FFF_FFFF
+          let mut any_occ = false
+          let mut all_remat = true
+          let mut li = 0
+          while li < list.length() {
+            let avid = list[li]
+            if ranges_intersect(intervals[avid].ranges, iv.ranges) {
+              any_occ = true
+              if !intervals[avid].is_remat {
+                all_remat = false
+              }
+              total_w += intervals[avid].spill_weight
+              let anu = next_use_after(intervals[avid].use_positions, cur_start)
+              if anu < min_nu {
+                min_nu = anu
+              }
+            }
+            li += 1
+          }
+          if !any_occ || (iv.is_remat && !all_remat) {
+            continue
+          }
+          let better = if !iv.is_remat && all_remat && !best.all_remat {
+            true
+          } else if !iv.is_remat && !all_remat && best.all_remat {
+            false
+          } else {
+            min_nu > best.next_use ||
+            (min_nu == best.next_use && total_w < best.weight)
+          }
+          if better {
+            best = #(
+              reg = Some(p),
+              all_remat = all_remat,
+              weight = total_w,
+              next_use = min_nu,
+            )
+          }
+        }
+        match best.reg {
+          Some(vp) => {
+            let list = reg_occupants[regs.ensure_slot(vp)]
+            let mut k = 0
+            while k < list.length() {
+              let avid = list[k]
+              if ranges_intersect(intervals[avid].ranges, iv.ranges) {
+                let _ = list.remove(k)
+                if intervals[avid].is_remat {
+                  homes[avid] = None
+                  is_remat_spilled[avid] = true
+                } else {
+                  homes[avid] = Some(Stack(do_spill(avid)))
+                }
+              } else {
+                k += 1
+              }
+            }
+            homes[vid] = Some(Reg(vp))
+            regs.record_callee(vp)
+            list.push(vid)
+          }
+          None =>
+            if iv.is_remat {
+              homes[vid] = None
+              is_remat_spilled[vid] = true
+            } else {
+              homes[vid] = Some(Stack(do_spill(vid)))
+            }
+        }
+      }
+    }
+  }
+
+  let mut hv = 0
+  while hv < nv {
+    if homes[hv] is Some(Reg(p)) {
+      let _ = regs.ensure_slot(p)
+    }
+    hv += 1
+  }
+
+  // Split Pass 1: Natural-loop-invariant register promotion (innermost loops first).
+  let promoted_in_block : Array[Map[Int32, PReg]] = Array(capacity=nb)
+  let extra_edge_pairs : Array[Array[Array[(Allocation, Allocation)]]] = Array(
+    capacity=nb,
+  )
+  let mut bi = 0
+  while bi < nb {
+    promoted_in_block.push(Map([]))
+    let ep : Array[Array[(Allocation, Allocation)]] = []
+    let mut s = 0
+    while s < prog.blocks[bi].succs.length() {
+      ep.push([])
+      s += 1
+    }
+    extra_edge_pairs.push(ep)
+    bi += 1
+  }
+  let loop_splits = promote_loop_invariants(
+    intervals,
+    homes,
+    promoted_in_block,
+    extra_edge_pairs,
+  )
+  let spills : SpillCounter = {
+    int_slots: int_slot_ranges.length(),
+    float_slots: float_slot_ranges.length(),
+    vec_slots: vec_slot_ranges.length(),
+  }
+  given spills : SpillCounter = spills
+  let edge_moves = resolve_edge_moves(homes, extra_edge_pairs)
+  let leg = legalize_blocks(
+    intervals,
+    homes,
+    is_remat_spilled,
+    promoted_in_block,
+  )
+  let block_inst_allocs = leg.block_inst_allocs
+  let block_edits = leg.block_edits
+  let block_remats = leg.block_remats
+  let saved_at_blk_inst = leg.saved_at_blk_inst
+  let safepoints = leg.safepoints
+  let num_splits = loop_splits + leg.num_splits
+
+  let snapshot_locs : Array[Array[(VReg, Allocation)]] = Array(
+    capacity=prog.snapshots.length(),
+  )
+  let mut s = 0
+  while s < prog.snapshots.length() {
+    let (bid, snap) = prog.snapshots[s]
+    s += 1
+    if !df.reachable[bid.id] {
+      snapshot_locs.push([])
+      continue
+    }
+    let saved_map = saved_at_blk_inst[bid.id][snap.inst_idx]
+    let locs : Array[(VReg, Allocation)] = Array(capacity=snap.live.length())
+    let mut lvi = 0
+    while lvi < snap.live.length() {
+      let v = snap.live[lvi]
+      guard homes[v.id] is Some(h) else {
+        raise InvalidProgram("CFG snapshot live vreg has no allocation")
+      }
+      let actual = match h {
+        Reg(p) =>
+          match saved_map.get(p) {
+            Some(tmp_slot) => Stack(tmp_slot)
+            None => h
+          }
+        Stack(_) => h
+      }
+      locs.push((v, actual))
+      lvi += 1
+    }
+    snapshot_locs.push(locs)
+  }
+
+  {
+    block_inst_allocs,
+    block_edits,
+    block_remats,
+    edge_moves,
+    snapshot_locs,
+    safepoints,
+    home_locs: homes,
+    num_int_spills: spills.int_slots,
+    num_float_spills: spills.float_slots,
+    num_vec_spills: spills.vec_slots,
+    num_splits,
+    used_callee_saved: regs.used_callee,
+  }
+}

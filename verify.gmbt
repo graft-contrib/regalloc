@@ -1,0 +1,673 @@
+///|
+/// Independent symbolic dataflow verifier for `AllocOutput`.
+/// Recomputes exact reachability and `live_in` sets from `program`, verifies
+/// block-entry non-interference, every instruction constraint/edit/snapshot,
+/// callee-saved tracking, spill-slot bounds, absence of bare `Stack -> Stack`
+/// moves, and every outgoing edge's pass-through values and block-param args.
+pub fn verify(
+  program : Program,
+  env : MachineEnv,
+  output : AllocOutput,
+) -> Unit raise RegAllocError {
+  given prog : Program = program
+  given env : MachineEnv = env
+  let nb = program.blocks.length()
+  if output.block_inst_allocs.length() != nb {
+    raise VerificationFailed("block_inst_allocs length mismatch")
+  }
+  if output.block_edits.length() != nb {
+    raise VerificationFailed("block_edits length mismatch")
+  }
+  if output.block_remats.length() != nb {
+    raise VerificationFailed("block_remats length mismatch")
+  }
+  if output.edge_moves.length() != nb {
+    raise VerificationFailed("edge_moves length mismatch")
+  }
+  if output.snapshot_locs.length() != program.snapshots.length() {
+    raise VerificationFailed("snapshot_locs length mismatch")
+  }
+  if output.home_locs.length() != program.num_vregs {
+    raise VerificationFailed("home_locs length mismatch")
+  }
+  if output.num_int_spills < 0 ||
+    output.num_float_spills < 0 ||
+    output.num_vec_spills < 0 {
+    raise VerificationFailed("negative spill slot count")
+  }
+  if output.num_splits < 0 {
+    raise VerificationFailed("negative split count")
+  }
+
+  let df = compute_dataflow()
+  let nv = program.num_vregs
+  let is_gc_vreg = Array::make(nv, false)
+  let mut gvi = 0
+  while gvi < program.gc_vregs.length() {
+    let gv = program.gc_vregs[gvi]
+    if gv.id >= 0 && gv.id < nv {
+      is_gc_vreg[gv.id] = true
+    }
+    gvi += 1
+  }
+  // Verify exact safepoint map ordering & count against reachable safepoint instructions.
+  let expected_sps : Array[(Int32, Int32)] = []
+  let sp_by_blk : Array[Map[Int32, SafepointMap]] = Array(capacity=nb)
+  let mut sp_init = 0
+  while sp_init < nb {
+    sp_by_blk.push(Map([]))
+    sp_init += 1
+  }
+  let mut sp_ri = 0
+  while sp_ri < df.rpo.length() {
+    let b = df.rpo[sp_ri]
+    let insts = program.blocks[b].insts
+    let mut i = 0
+    while i < insts.length() {
+      if insts[i].is_safepoint {
+        expected_sps.push((b, i))
+      }
+      i += 1
+    }
+    sp_ri += 1
+  }
+  if output.safepoints.length() != expected_sps.length() {
+    raise VerificationFailed("safepoints length mismatch")
+  }
+  let mut sp_idx = 0
+  while sp_idx < expected_sps.length() {
+    let sp = output.safepoints[sp_idx]
+    let (eb, ei) = expected_sps[sp_idx]
+    if sp.block.id != eb || sp.inst_idx != ei {
+      raise VerificationFailed("safepoint order/location mismatch")
+    }
+    sp_by_blk[eb][ei] = sp
+    sp_idx += 1
+  }
+  let all_snaps : Array[SnapshotReq] = Array(
+    capacity=program.snapshots.length(),
+  )
+  let mut s = 0
+  while s < program.snapshots.length() {
+    all_snaps.push(program.snapshots[s].1)
+    s += 1
+  }
+  let is_remat_vreg = Array::make(nv, false)
+  let mut rvi = 0
+  while rvi < program.remat_vregs.length() {
+    let rv = program.remat_vregs[rvi]
+    if rv.id >= 0 && rv.id < nv {
+      is_remat_vreg[rv.id] = true
+    }
+    rvi += 1
+  }
+  let mut sns_i = 0
+  while sns_i < program.snapshots.length() {
+    let live = program.snapshots[sns_i].1.live
+    let mut lvi = 0
+    while lvi < live.length() {
+      let sv = live[lvi]
+      if sv.id >= 0 && sv.id < nv {
+        is_remat_vreg[sv.id] = false
+      }
+      lvi += 1
+    }
+    sns_i += 1
+  }
+  let mut gvr_i = 0
+  while gvr_i < program.gc_vregs.length() {
+    let gv = program.gc_vregs[gvr_i]
+    if gv.id >= 0 && gv.id < nv {
+      is_remat_vreg[gv.id] = false
+    }
+    gvr_i += 1
+  }
+  let mut bk_i = 0
+  while bk_i < program.blocks.length() {
+    let blk = program.blocks[bk_i]
+    let mut pki = 0
+    while pki < blk.params.length() {
+      is_remat_vreg[blk.params[pki].id] = false
+      pki += 1
+    }
+    let mut eki = 0
+    while eki < blk.succs.length() {
+      let args = blk.succs[eki].args
+      let mut aki = 0
+      while aki < args.length() {
+        is_remat_vreg[args[aki].id] = false
+        aki += 1
+      }
+      eki += 1
+    }
+    bk_i += 1
+  }
+
+  given ctx : VerifyCtx = {
+    env,
+    num_int_spills: output.num_int_spills,
+    num_float_spills: output.num_float_spills,
+    num_vec_spills: output.num_vec_spills,
+    used_callee: output.used_callee_saved,
+    is_gc_vreg,
+    is_remat_vreg,
+    program_snaps: all_snaps,
+    output_snaps: output.snapshot_locs,
+  }
+
+  // Proven loop-invariant register promotions verified from the intersection
+  // of all reachable preheader entry edges into each natural loop header.
+  let promoted_at_block : Array[Array[(PReg, Int32)]] = Array(capacity=nb)
+  let mut p_init = 0
+  while p_init < nb {
+    promoted_at_block.push([])
+    p_init += 1
+  }
+  let mut lpi = 0
+  while lpi < df.natural_loops.length() {
+    let lp_pair = df.natural_loops[lpi]
+    lpi += 1
+    let header = lp_pair.0
+    let in_loop = lp_pair.1
+    if header == program.entry.id {
+      continue
+    }
+    let mut irreducible = false
+    let mut ri = 0
+    while ri < df.rpo.length() {
+      let pred = df.rpo[ri]
+      ri += 1
+      if in_loop[pred] {
+        continue
+      }
+      let succs = program.blocks[pred].succs
+      let mut si = 0
+      while si < succs.length() {
+        let tgt = succs[si].block.id
+        if in_loop[tgt] && tgt != header {
+          irreducible = true
+          break
+        }
+        si += 1
+      }
+      if irreducible {
+        break
+      }
+    }
+    if irreducible {
+      continue
+    }
+    let header_in = df.live_in[header].to_list(nv)
+    let home_to_vid : Map[Allocation, Int32] = Map([])
+    let entry_regs : Map[PReg, Bool] = Map([])
+    let mut hli = 0
+    while hli < header_in.length() {
+      let vid = header_in[hli]
+      match output.home_locs[vid] {
+        Some(Stack(sl)) => { home_to_vid[Stack(sl)] = vid }
+        Some(Reg(pr)) => { entry_regs[pr] = true }
+        None => ()
+      }
+      hli += 1
+    }
+    let hparams = program.blocks[header].params
+    let mut hpi = 0
+    while hpi < hparams.length() {
+      if output.home_locs[hparams[hpi].id] is Some(Reg(pr)) {
+        entry_regs[pr] = true
+      }
+      hpi += 1
+    }
+    if home_to_vid.is_empty() {
+      continue
+    }
+    let pre_sets : Array[Array[(PReg, Int32)]] = []
+    let mut pri = 0
+    while pri < df.rpo.length() {
+      let pred = df.rpo[pri]
+      pri += 1
+      if in_loop[pred] {
+        continue
+      }
+      let succs = program.blocks[pred].succs
+      let mut si = 0
+      while si < succs.length() {
+        if succs[si].block.id == header {
+          let origin : Map[Allocation, Int32] = Map([])
+          let hkeys = home_to_vid.keys().to_array()
+          let mut hki = 0
+          while hki < hkeys.length() {
+            let loc = hkeys[hki]
+            if home_to_vid.get(loc) is Some(vid) {
+              origin[loc] = vid
+            }
+            hki += 1
+          }
+          let emoves = output.edge_moves[pred][si]
+          let mut emi = 0
+          while emi < emoves.length() {
+            match emoves[emi] {
+              Move(src, dst) =>
+                match origin.get(src) {
+                  Some(vid) => { origin[dst] = vid }
+                  None => origin.remove(dst)
+                }
+            }
+            emi += 1
+          }
+          let delivered : Array[(PReg, Int32)] = []
+          let okeys = origin.keys().to_array()
+          let mut oki = 0
+          while oki < okeys.length() {
+            let loc = okeys[oki]
+            if loc is Reg(p) &&
+              !is_scratch(p) &&
+              !entry_regs.contains(p) &&
+              origin.get(loc) is Some(vid) {
+              delivered.push((p, vid))
+            }
+            oki += 1
+          }
+          pre_sets.push(delivered)
+        }
+        si += 1
+      }
+    }
+    if pre_sets.is_empty() {
+      continue
+    }
+    let first_pre = pre_sets[0]
+    let mut ci = 0
+    while ci < first_pre.length() {
+      let cand = first_pre[ci]
+      ci += 1
+      let mut all_have = true
+      let mut k = 1
+      while k < pre_sets.length() {
+        if !pre_sets[k].contains(cand) {
+          all_have = false
+          break
+        }
+        k += 1
+      }
+      if !all_have {
+        continue
+      }
+      let vid = cand.1
+      let mut def_in_loop = false
+      let mut lb = 0
+      while lb < nb {
+        if in_loop[lb] {
+          let blk = program.blocks[lb]
+          let mut pki = 0
+          while pki < blk.params.length() {
+            if blk.params[pki].id == vid {
+              def_in_loop = true
+              break
+            }
+            pki += 1
+          }
+          if !def_in_loop {
+            let mut ii = 0
+            while ii < blk.insts.length() {
+              let ops = blk.insts[ii].operands
+              let mut oj = 0
+              while oj < ops.length() {
+                match ops[oj] {
+                  Def(dv, _) =>
+                    if dv.id == vid {
+                      def_in_loop = true
+                      break
+                    }
+                  EarlyDef(dv, _) =>
+                    if dv.id == vid {
+                      def_in_loop = true
+                      break
+                    }
+                  _ => ()
+                }
+                oj += 1
+              }
+              if def_in_loop {
+                break
+              }
+              ii += 1
+            }
+          }
+          if def_in_loop {
+            break
+          }
+        }
+        lb += 1
+      }
+      if !def_in_loop {
+        let mut pb = 0
+        while pb < nb {
+          if in_loop[pb] && !promoted_at_block[pb].contains(cand) {
+            promoted_at_block[pb].push(cand)
+          }
+          pb += 1
+        }
+      }
+    }
+  }
+
+  let mut rpi = 0
+  while rpi < df.rpo.length() {
+    let b = df.rpo[rpi]
+    rpi += 1
+    let blk = program.blocks[b]
+    let ni = blk.insts.length()
+    let blk_at = @fmt.format!(" in block {}", b)
+    if output.block_inst_allocs[b].length() != ni {
+      raise VerificationFailed(
+        @fmt.format!("block inst alloc count mismatch{}", blk_at),
+      )
+    }
+    if output.edge_moves[b].length() != blk.succs.length() {
+      raise VerificationFailed(
+        @fmt.format!("edge_moves succ count mismatch{}", blk_at),
+      )
+    }
+
+    // Check entry state: all live_in[b] and block params must occupy distinct homes.
+    let state : Map[Allocation, Int32] = Map([])
+    let in_list = df.live_in[b].to_list(nv)
+    let mut ili = 0
+    while ili < in_list.length() {
+      let vid = in_list[ili]
+      ili += 1
+      if is_remat_vreg[vid] && output.home_locs[vid] is None {
+        continue
+      }
+      guard output.home_locs[vid] is Some(loc) else {
+        raise VerificationFailed(
+          @fmt.format!("live_in v{} missing home{}", vid, blk_at),
+        )
+      }
+      if loc.class() != program.vreg_classes[vid] {
+        raise VerificationFailed(
+          @fmt.format!("live_in class mismatch{}", blk_at),
+        )
+      }
+      match loc {
+        Reg(p) => verify_callee_recorded(p, blk_at)
+        Stack(sl) => {
+          let lim = slot_limit(sl.class)
+          if sl.index < 0 || sl.index >= lim {
+            raise VerificationFailed(
+              @fmt.format!("live_in spill slot OOB{}", blk_at),
+            )
+          }
+        }
+      }
+      if state.get(loc) is Some(other) && other != vid {
+        raise VerificationFailed(
+          @fmt.format!(
+            "block entry collision between v{} and v{}{}",
+            other,
+            vid,
+            blk_at,
+          ),
+        )
+      }
+      state[loc] = vid
+    }
+    let mut pki = 0
+    while pki < blk.params.length() {
+      let p = blk.params[pki]
+      pki += 1
+      guard output.home_locs[p.id] is Some(loc) else {
+        raise VerificationFailed(
+          @fmt.format!("block param v{} missing home{}", p.id, blk_at),
+        )
+      }
+      if loc.class() != p.class {
+        raise VerificationFailed(
+          @fmt.format!("block param class mismatch{}", blk_at),
+        )
+      }
+      match loc {
+        Reg(pr) => verify_callee_recorded(pr, blk_at)
+        Stack(sl) => {
+          let lim = slot_limit(sl.class)
+          if sl.index < 0 || sl.index >= lim {
+            raise VerificationFailed(
+              @fmt.format!("block param spill slot OOB{}", blk_at),
+            )
+          }
+        }
+      }
+      if state.get(loc) is Some(other) && other != p.id {
+        raise VerificationFailed(
+          @fmt.format!(
+            "block entry param collision between v{} and v{}{}",
+            other,
+            p.id,
+            blk_at,
+          ),
+        )
+      }
+      state[loc] = p.id
+    }
+    let mut prmi = 0
+    while prmi < promoted_at_block[b].length() {
+      let (pr, vid) = promoted_at_block[b][prmi]
+      let loc = Reg(pr)
+      if state.get(loc) is Some(other) && other != vid {
+        raise VerificationFailed(
+          @fmt.format!(
+            "promoted reg collision between v{} and v{}{}",
+            other,
+            vid,
+            blk_at,
+          ),
+        )
+      }
+      state[loc] = vid
+      prmi += 1
+    }
+
+    // Index block edits and remats.
+    let before_edits : Array[Array[Edit]] = Array(capacity=ni)
+    let before_remats : Array[Array[(VReg, PReg)]] = Array(capacity=ni)
+    let after_edits : Array[Array[Edit]] = Array(capacity=ni)
+    let mut ki = 0
+    while ki < ni {
+      before_edits.push([])
+      before_remats.push([])
+      after_edits.push([])
+      ki += 1
+    }
+    let mut ei = 0
+    while ei < output.block_edits[b].length() {
+      let entry = output.block_edits[b][ei]
+      match entry.0 {
+        Before(idx) => {
+          if idx < 0 || idx >= ni {
+            raise VerificationFailed(
+              @fmt.format!("Before edit index out of range{}", blk_at),
+            )
+          }
+          before_edits[idx].push(entry.1)
+        }
+        After(idx) => {
+          if idx < 0 || idx >= ni {
+            raise VerificationFailed(
+              @fmt.format!("After edit index out of range{}", blk_at),
+            )
+          }
+          after_edits[idx].push(entry.1)
+        }
+      }
+      ei += 1
+    }
+    let mut rmi = 0
+    while rmi < output.block_remats[b].length() {
+      let rm = output.block_remats[b][rmi]
+      match rm.0 {
+        Before(idx) => {
+          if idx < 0 || idx >= ni {
+            raise VerificationFailed(
+              @fmt.format!("Before remat index out of range{}", blk_at),
+            )
+          }
+          before_remats[idx].push((rm.1, rm.2))
+        }
+        After(_) =>
+          raise VerificationFailed(
+            @fmt.format!("After remat edit is not permitted{}", blk_at),
+          )
+      }
+      rmi += 1
+    }
+
+    let expected_gc_at : Array[Array[Int32]] = Array(capacity=ni)
+    let mut gci = 0
+    while gci < ni {
+      expected_gc_at.push([])
+      gci += 1
+    }
+    if !sp_by_blk[b].is_empty() {
+      let bs = BitSet::new(nv)
+      bs.copy_from(df.live_out[b])
+      let mut ri_gc = ni - 1
+      while ri_gc >= 0 {
+        let inst = blk.insts[ri_gc]
+        let mut dj = 0
+        while dj < inst.operands.length() {
+          match inst.operands[dj] {
+            Def(dv, _) => bs.remove(dv.id)
+            EarlyDef(dv, _) => bs.remove(dv.id)
+            _ => ()
+          }
+          dj += 1
+        }
+        if inst.is_safepoint {
+          let lst = bs.to_list(nv)
+          let mut lki = 0
+          while lki < lst.length() {
+            let vid = lst[lki]
+            if is_gc_vreg[vid] {
+              expected_gc_at[ri_gc].push(vid)
+            }
+            lki += 1
+          }
+        }
+        let mut uj = 0
+        while uj < inst.operands.length() {
+          if inst.operands[uj] is Use(uv, _) {
+            let _ = bs.set(uv.id)
+          }
+          uj += 1
+        }
+        ri_gc -= 1
+      }
+    }
+
+    let snaps = df.snap_by_block[b]
+    let mut ii = 0
+    while ii < ni {
+      verify_inst_step(
+        ii,
+        blk.insts[ii],
+        output.block_inst_allocs[b][ii],
+        before_edits[ii],
+        before_remats[ii],
+        after_edits[ii],
+        snaps.get(ii),
+        sp_by_blk[b].get(ii),
+        expected_gc_at[ii],
+        state,
+        true,
+      )
+      ii += 1
+    }
+
+    // Verify every outgoing edge independently on a snapshot of exit state.
+    let mut es = 0
+    while es < blk.succs.length() {
+      let edge = blk.succs[es]
+      let target = program.blocks[edge.block.id]
+      let edge_ctx = @fmt.format!(" on edge {}->{}", b, edge.block.id)
+      let edge_state : Map[Allocation, Int32] = Map([])
+      let skeys = state.keys().to_array()
+      let mut ski = 0
+      while ski < skeys.length() {
+        let k = skeys[ski]
+        if state.get(k) is Some(v) {
+          edge_state[k] = v
+        }
+        ski += 1
+      }
+      let emoves = output.edge_moves[b][es]
+      let mut emi = 0
+      while emi < emoves.length() {
+        apply_verify_edit(emoves[emi], edge_ctx, edge_state)
+        emi += 1
+      }
+      // Verify pass-through live_in values of target.
+      let target_in = df.live_in[edge.block.id].to_list(nv)
+      let mut tli = 0
+      while tli < target_in.length() {
+        let vid = target_in[tli]
+        tli += 1
+        if is_remat_vreg[vid] && output.home_locs[vid] is None {
+          continue
+        }
+        guard output.home_locs[vid] is Some(loc) else {
+          raise VerificationFailed(
+            @fmt.format!("target live_in v{} missing home{}", vid, edge_ctx),
+          )
+        }
+        if edge_state.get(loc) != Some(vid) {
+          raise VerificationFailed(
+            @fmt.format!("pass-through v{} clobbered{}", vid, edge_ctx),
+          )
+        }
+      }
+      // Verify block-parameter transfers.
+      let mut ak = 0
+      while ak < edge.args.length() {
+        let arg_vid = edge.args[ak].id
+        let param_vid = target.params[ak].id
+        guard output.home_locs[param_vid] is Some(ploc) else {
+          raise VerificationFailed(
+            @fmt.format!(
+              "target param v{} missing home{}",
+              param_vid,
+              edge_ctx,
+            ),
+          )
+        }
+        if edge_state.get(ploc) != Some(arg_vid) {
+          raise VerificationFailed(
+            @fmt.format!(
+              "param v{} expected arg v{}{}",
+              param_vid,
+              arg_vid,
+              edge_ctx,
+            ),
+          )
+        }
+        ak += 1
+      }
+      // Verify promoted loop-invariant registers remain intact across in-loop edges.
+      let tgt_promos = promoted_at_block[edge.block.id]
+      let mut tpi = 0
+      while tpi < tgt_promos.length() {
+        let promo = tgt_promos[tpi]
+        if promoted_at_block[b].contains(promo) {
+          let (pr, vid) = promo
+          if edge_state.get(Reg(pr)) != Some(vid) {
+            raise VerificationFailed(
+              @fmt.format!("promoted reg for v{} clobbered{}", vid, edge_ctx),
+            )
+          }
+        }
+        tpi += 1
+      }
+      es += 1
+    }
+  }
+}

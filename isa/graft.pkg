@@ -1,0 +1,9 @@
+// Graft type-level API (Match Types, NamedTuple bank rows, using/given IR
+// builder, and #graft.monomorph const-Bool ISA specialization).
+mbt_compat = "off"
+
+uses {
+  "graft-contrib/regalloc",
+  "graft-contrib/regalloc/isa/abi",
+  "graft-lang/std/tuple",
+}

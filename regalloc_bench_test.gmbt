@@ -1,0 +1,161 @@
+///|
+type BenchLoopSpec = #(
+  num_vregs : Int32,
+  pre_defs : Int32,
+  call_period : Int32,
+  use_period : Int32,
+)
+
+///|
+fn build_single_loop_bench() using (spec : BenchLoopSpec) -> @regalloc.Program {
+  let #(num_vregs = nv, pre_defs~, call_period~, use_period~) = spec
+  let int_cls : @regalloc.RegClass = .Int
+  let classes = Array::make(nv, int_cls)
+  let v = fn(id : Int32) { @regalloc.VReg::new(id, int_cls) }
+  let pre_insts : Array[@regalloc.Inst] = []
+  for i in 0..<pre_defs {
+    pre_insts.push(@regalloc.Inst::new([@regalloc.Def(v(i), @regalloc.AnyReg)]))
+  }
+  let loop_insts : Array[@regalloc.Inst] = []
+  for i in (pre_defs + 1)..<nv {
+    let ops : Array[@regalloc.Operand] = [
+      @regalloc.Use(v(i - 1), @regalloc.AnyReg),
+      @regalloc.Use(v(i % 10), @regalloc.AnyReg),
+      @regalloc.Def(v(i), @regalloc.AnyReg),
+    ]
+    loop_insts.push(@regalloc.Inst::new(ops, is_call=i % call_period == 0))
+    if i % use_period == 0 {
+      loop_insts.push(
+        @regalloc.Inst::new([@regalloc.Use(v(i), @regalloc.AnyReg)]),
+      )
+    }
+  }
+  @regalloc.Program::new(
+    num_vregs=nv,
+    vreg_classes=classes,
+    blocks=[
+      @regalloc.Block::new(
+        insts=pre_insts,
+        succs=[
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(1), args=[v(0)]),
+        ],
+      ),
+      @regalloc.Block::new(
+        params=[v(pre_defs)],
+        insts=loop_insts,
+        succs=[
+          @regalloc.BranchTarget::new(
+            @regalloc.BlockId::new(1),
+            args=[v(nv - 1)],
+          ),
+        ],
+      ),
+    ],
+  )
+}
+
+///|
+fn bench_alloc_spills(prog : @regalloc.Program) using (
+  env : @regalloc.MachineEnv,
+) -> Int32 {
+  let out = prog |> @regalloc.allocate(env) catch {
+    _ => abort("alloc")
+  }
+  out.num_int_spills
+}
+
+///|
+test "bench allocate single-loop 500 insts / 300 vregs" {
+  given env : @regalloc.MachineEnv = make_env(6, 4, 4, 4)
+  given spec : BenchLoopSpec = #(
+    num_vregs = 300,
+    pre_defs = 20,
+    call_period = 40,
+    use_period = 5,
+  )
+  let prog = build_single_loop_bench()
+  let mut acc = 0
+  let b : @bench.T = @bench.Bench()
+  b.bench(
+    name="regalloc_single_loop_300_vregs",
+    count=2U,
+    () => { acc += bench_alloc_spills(prog) },
+  )
+  b.keep(acc)
+}
+
+///|
+test "bench allocate 20 blocks / ~400 insts" {
+  given env : @regalloc.MachineEnv = make_env(6, 4, 4, 4)
+  let cfg : #(
+    num_blocks : Int32,
+    insts_per_block : Int32,
+    back_edge_mod : Int32,
+  ) = #(num_blocks = 20, insts_per_block = 20, back_edge_mod = 4)
+  let nb = cfg.num_blocks
+  let int_cls : @regalloc.RegClass = .Int
+  let classes : Array[@regalloc.RegClass] = []
+  let mk_v = fn() -> @regalloc.VReg {
+    let id = classes.length()
+    classes.push(int_cls)
+    @regalloc.VReg::new(id, int_cls)
+  }
+  let blocks : Array[@regalloc.Block] = []
+  let entry_v = mk_v()
+  let params : Array[@regalloc.VReg] = [entry_v]
+  for _ in 1..<nb {
+    params.push(mk_v())
+  }
+  blocks.push(
+    @regalloc.Block::new(
+      insts=[@regalloc.Inst::new([@regalloc.Def(entry_v, @regalloc.AnyReg)])],
+      succs=[
+        @regalloc.BranchTarget::new(@regalloc.BlockId::new(1), args=[entry_v]),
+      ],
+    ),
+  )
+  for bi in 1..<nb {
+    let p = params[bi]
+    let mut cur = p
+    let insts : Array[@regalloc.Inst] = []
+    for ii in 0..<cfg.insts_per_block {
+      let nxt = mk_v()
+      insts.push(
+        @regalloc.Inst::new(
+          [
+            @regalloc.Use(cur, @regalloc.AnyReg),
+            @regalloc.Use(entry_v, @regalloc.AnyReg),
+            @regalloc.Def(nxt, @regalloc.AnyReg),
+          ],
+          is_call=ii == 10,
+        ),
+      )
+      cur = nxt
+    }
+    let succs : Array[@regalloc.BranchTarget] = []
+    if bi + 1 < nb {
+      succs.push(
+        @regalloc.BranchTarget::new(@regalloc.BlockId::new(bi + 1), args=[cur]),
+      )
+      if bi % cfg.back_edge_mod == 0 {
+        succs.push(
+          @regalloc.BranchTarget::new(@regalloc.BlockId::new(bi), args=[cur]),
+        )
+      }
+    }
+    blocks.push(@regalloc.Block::new(params=[p], insts~, succs~))
+  }
+  let prog = @regalloc.Program::new(
+    num_vregs=classes.length(),
+    vreg_classes=classes,
+    blocks~,
+  )
+  let mut acc = 0
+  let b : @bench.T = @bench.Bench()
+  b.bench(
+    name="regalloc_20_blocks_400_insts",
+    count=2U,
+    () => { acc += bench_alloc_spills(prog) },
+  )
+  b.keep(acc)
+}

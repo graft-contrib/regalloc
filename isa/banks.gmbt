@@ -1,0 +1,584 @@
+///|
+/// Type-level register bank separation and `NamedTuple` row algebra
+/// (`BankSet[Banks]`, `FromStruct[T]`, `All`, Match Types, `#inline match`,
+/// `#graft.monomorph`).
+///
+/// Virtual registers (`TypedVReg[B]`), physical registers (`TypedPReg[B]`),
+/// spill slots (`TypedSpill[B]`), and locations (`TypedLoc[B]`) are phantom-
+/// indexed by bank type `B`, making cross-bank fixed constraints and cross-bank
+/// parallel moves unrepresentable at compile time with zero runtime overhead.
+
+///|
+/// Metadata returned by a single-method `RegBank` implementation.
+#derive(Eq, Hash, Debug)
+pub(all) struct BankTag[B] {
+  tag : B
+  reg_class : @regalloc.RegClass
+  name : String
+}
+
+///|
+/// Trait implemented by zero-sized register bank tag types (`GprBank`,
+/// `FprBank`, `VecBank`, or custom user-defined target banks).
+pub(open) trait RegBank {
+  fn bank_tag() -> BankTag[Self]
+}
+
+///|
+/// General-purpose integer register bank tag.
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct GprBank {}
+
+///|
+pub impl RegBank for GprBank with bank_tag() {
+  { tag: GprBank::{ }, reg_class: @regalloc.Int, name: "gpr", }
+}
+
+///|
+/// Scalar floating-point register bank tag.
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct FprBank {}
+
+///|
+pub impl RegBank for FprBank with bank_tag() {
+  { tag: FprBank::{ }, reg_class: @regalloc.Float, name: "fpr", }
+}
+
+///|
+/// SIMD / vector register bank tag.
+#valtype
+#derive(Eq, Hash, Debug)
+pub(all) struct VecBank {}
+
+///|
+pub impl RegBank for VecBank with bank_tag() {
+  { tag: VecBank::{ }, reg_class: @regalloc.Vector, name: "vec", }
+}
+
+///|
+/// Returns the `@regalloc.RegClass` associated with bank tag `B`.
+#graft.monomorph
+pub fn[B : RegBank] bank_reg_class() -> @regalloc.RegClass {
+  let info : BankTag[B] = RegBank::bank_tag()
+  info.reg_class
+}
+
+///|
+/// Returns the canonical human name for bank tag `B`.
+#graft.monomorph
+pub fn[B : RegBank] bank_tag_name() -> String {
+  let info : BankTag[B] = RegBank::bank_tag()
+  info.name
+}
+
+///|
+/// Phantom-bank-indexed virtual register handle (carries zero-sized bank tag `B`).
+#derive(Eq, Hash, Debug)
+pub struct TypedVReg[B] {
+  id : Int32
+  bank : B
+}
+
+///|
+pub fn[B : RegBank] TypedVReg::new(id : Int32) -> TypedVReg[B] {
+  let info : BankTag[B] = RegBank::bank_tag()
+  { id, bank: info.tag, }
+}
+
+///|
+pub fn[B : RegBank] TypedVReg::erased(self : TypedVReg[B]) -> @regalloc.VReg {
+  let info : BankTag[B] = RegBank::bank_tag()
+  @regalloc.VReg::new(self.id, info.reg_class)
+}
+
+///|
+/// Phantom-bank-indexed physical register handle (carries zero-sized bank tag `B`).
+#derive(Eq, Hash, Debug)
+pub struct TypedPReg[B] {
+  index : Int32
+  bank : B
+}
+
+///|
+pub fn[B : RegBank] TypedPReg::new(index : Int32) -> TypedPReg[B] {
+  let info : BankTag[B] = RegBank::bank_tag()
+  { index, bank: info.tag, }
+}
+
+///|
+pub fn[B : RegBank] TypedPReg::erased(self : TypedPReg[B]) -> @regalloc.PReg {
+  let info : BankTag[B] = RegBank::bank_tag()
+  @regalloc.PReg::new(info.reg_class, self.index)
+}
+
+///|
+/// Phantom-bank-indexed spill slot handle (carries zero-sized bank tag `B`).
+#derive(Eq, Hash, Debug)
+pub struct TypedSpill[B] {
+  index : Int32
+  bank : B
+}
+
+///|
+pub fn[B : RegBank] TypedSpill::new(index : Int32) -> TypedSpill[B] {
+  let info : BankTag[B] = RegBank::bank_tag()
+  { index, bank: info.tag, }
+}
+
+///|
+pub fn[B : RegBank] TypedSpill::erased(
+  self : TypedSpill[B],
+) -> @regalloc.SpillSlot {
+  let info : BankTag[B] = RegBank::bank_tag()
+  @regalloc.SpillSlot::new(self.index, info.reg_class)
+}
+
+///|
+/// Bank-typed storage location guaranteeing `Phys` and `Spill` belong to bank `B`.
+#derive(Eq, Hash, Debug)
+pub(all) enum TypedLoc[B] {
+  Phys(TypedPReg[B])
+  Spill(TypedSpill[B])
+}
+
+///|
+pub fn[B : RegBank] TypedLoc::erased(
+  self : TypedLoc[B],
+) -> @regalloc.Allocation {
+  match self {
+    Phys(p) => @regalloc.Reg(p.erased())
+    Spill(s) => @regalloc.Stack(s.erased())
+  }
+}
+
+///|
+/// Resolves parallel moves strictly within a single register bank `B`.
+/// Cross-bank moves are impossible to construct at compile time.
+pub fn[B : RegBank] resolve_bank_moves(
+  moves : Array[(TypedLoc[B], TypedLoc[B])],
+  scratch : TypedPReg[B],
+) -> Array[@regalloc.Edit] raise @regalloc.RegAllocError {
+  let pairs : Array[(@regalloc.Allocation, @regalloc.Allocation)] = Array(
+    capacity=moves.length(),
+  )
+  let mut i = 0
+  while i < moves.length() {
+    let (src, dst) = moves[i]
+    pairs.push((src.erased(), dst.erased()))
+    i += 1
+  }
+  let info : BankTag[B] = RegBank::bank_tag()
+  let cls = info.reg_class
+  let sc_i = match cls {
+    Int => scratch.erased()
+    _ => @regalloc.PReg::int(30)
+  }
+  let sc_f = match cls {
+    Float => scratch.erased()
+    _ => @regalloc.PReg::float(31)
+  }
+  let sc_v = match cls {
+    Vector => scratch.erased()
+    _ => @regalloc.PReg::vec(31)
+  }
+  @regalloc.resolve_parallel_moves_checked(pairs, sc_i, sc_f, scratch_vec=sc_v)
+}
+
+///|
+/// Per-bank physical register pool configuration indexed by bank type `B`.
+/// Every preferred, non-preferred, caller-saved, and scratch register is
+/// statically proven to belong to bank `B`.
+#derive(Eq, Debug)
+pub(all) struct BankConfig[B] {
+  preferred : Array[TypedPReg[B]]
+  non_preferred : Array[TypedPReg[B]]
+  caller_saved : Array[TypedPReg[B]]
+  scratch : TypedPReg[B]
+}
+
+///|
+pub fn[B] BankConfig::new(
+  preferred~ : Array[TypedPReg[B]],
+  non_preferred~ : Array[TypedPReg[B]] = [],
+  caller_saved~ : Array[TypedPReg[B]] = [],
+  scratch~ : TypedPReg[B],
+) -> BankConfig[B] {
+  { preferred, non_preferred, caller_saved, scratch, }
+}
+
+///|
+/// Materialized register pool for a single bank descriptor.
+#derive(Eq, Debug)
+pub(all) struct BankPool {
+  reg_class : @regalloc.RegClass
+  preferred : Array[@regalloc.PReg]
+  non_preferred : Array[@regalloc.PReg]
+  caller_saved : Array[@regalloc.PReg]
+  scratch : @regalloc.PReg
+}
+
+///|
+pub fn BankPool::total_regs(self : BankPool) -> Int32 {
+  self.preferred.length() + self.non_preferred.length()
+}
+
+///|
+/// Trait implemented by bank entries in a `NamedTuple` row or `FromStruct[T]`
+/// bank specification, discharged statically via `All[Banks, BankDescriptor]`.
+pub(open) trait BankDescriptor {
+  fn bank_pool(Self) -> BankPool
+}
+
+///|
+fn[B : RegBank] erase_preg_array(
+  xs : Array[TypedPReg[B]],
+) -> Array[@regalloc.PReg] {
+  let out : Array[@regalloc.PReg] = Array(capacity=xs.length())
+  let mut i = 0
+  while i < xs.length() {
+    out.push(xs[i].erased())
+    i += 1
+  }
+  out
+}
+
+///|
+pub impl[B : RegBank] BankDescriptor for BankConfig[B] with bank_pool(self) {
+  let info : BankTag[B] = RegBank::bank_tag()
+  {
+    reg_class: info.reg_class,
+    preferred: erase_preg_array(self.preferred),
+    non_preferred: erase_preg_array(self.non_preferred),
+    caller_saved: erase_preg_array(self.caller_saved),
+    scratch: self.scratch.erased(),
+  }
+}
+
+///|
+/// Compile-time Match Type extracting the phantom bank tag `B` from `BankConfig[B]`.
+pub type BankTagOf[Spec] = match Spec {
+  BankConfig[B] => B
+  Other => CompileError["regalloc/isa: expected BankConfig[B], got ", Other]
+}
+
+///|
+/// Compile-time Match Type projecting the virtual register handle type for
+/// bank label `K` inside a target `NamedTuple` row `Banks`.
+pub type BankVReg[Banks : NamedTuple, K : Label] = TypedVReg[BankTagOf[@tuple.FieldType[Banks, K]]]
+
+///|
+/// Compile-time Match Type projecting the physical register handle type for
+/// bank label `K` inside a target `NamedTuple` row `Banks`.
+pub type BankPReg[Banks : NamedTuple, K : Label] = TypedPReg[BankTagOf[@tuple.FieldType[Banks, K]]]
+
+///|
+/// Compile-time Match Type mapping any bank `NamedTuple` row `R` to a
+/// same-labeled `NamedTuple` row of `Int32` counts (register pools or spills).
+pub type BankCounts[R : NamedTuple] = match R {
+  #() => #()
+  #(K : _, ..Rest) => #(K : Int32, ..BankCounts[Rest])
+}
+
+///|
+/// Container holding a target's heterogeneous register banks as a typed
+/// `NamedTuple` row (e.g. `BankSet[#(gpr : BankConfig[GprBank], fpr : BankConfig[FprBank])]`).
+#derive(Eq, Debug)
+pub(all) struct BankSet[Banks] {
+  banks : Banks
+}
+
+///|
+pub fn[Banks] BankSet::new(banks : Banks) -> BankSet[Banks] {
+  BankSet::{ banks, }
+}
+
+///|
+/// Constructs a bank-typed virtual register handle for bank label `K` inside a
+/// target `NamedTuple` row `Banks`, verified at compile time via `BankVReg`.
+#graft.monomorph
+pub fn[Banks : NamedTuple, K : Label] bank_vreg(
+  id : Int32,
+) -> BankVReg[Banks, K] {
+  TypedVReg::new(id)
+}
+
+///|
+/// Constructs a bank-typed physical register handle for bank label `K` inside a
+/// target `NamedTuple` row `Banks`, verified at compile time via `BankPReg`.
+#graft.monomorph
+pub fn[Banks : NamedTuple, K : Label] bank_preg(
+  index : Int32,
+) -> BankPReg[Banks, K] {
+  TypedPReg::new(index)
+}
+
+///|
+#doc(hidden)
+pub struct EnvAccumulator {
+  mut has_int : Bool
+  mut has_float : Bool
+  mut has_vec : Bool
+  mut pref_int : Array[@regalloc.PReg]
+  mut non_pref_int : Array[@regalloc.PReg]
+  mut caller_int : Array[@regalloc.PReg]
+  mut scratch_int : @regalloc.PReg
+  mut pref_float : Array[@regalloc.PReg]
+  mut non_pref_float : Array[@regalloc.PReg]
+  mut caller_float : Array[@regalloc.PReg]
+  mut scratch_float : @regalloc.PReg
+  mut pref_vec : Array[@regalloc.PReg]
+  mut non_pref_vec : Array[@regalloc.PReg]
+  mut caller_vec : Array[@regalloc.PReg]
+  mut scratch_vec : @regalloc.PReg
+}
+
+///|
+#doc(hidden)
+pub fn EnvAccumulator::new() -> EnvAccumulator {
+  {
+    has_int: false,
+    has_float: false,
+    has_vec: false,
+    pref_int: [],
+    non_pref_int: [],
+    caller_int: [],
+    scratch_int: @regalloc.PReg::int(30),
+    pref_float: [],
+    non_pref_float: [],
+    caller_float: [],
+    scratch_float: @regalloc.PReg::float(31),
+    pref_vec: [],
+    non_pref_vec: [],
+    caller_vec: [],
+    scratch_vec: @regalloc.PReg::vec(31),
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[D : BankDescriptor] EnvAccumulator::add_bank(
+  self : EnvAccumulator,
+  label : String,
+  desc : D,
+) -> Unit raise @regalloc.RegAllocError {
+  let pool = BankDescriptor::bank_pool(desc)
+  match pool.reg_class {
+    Int => {
+      if self.has_int {
+        raise @regalloc.InvalidProgram(
+          "duplicate Int register bank at field '\{label}'",
+        )
+      }
+      self.has_int = true
+      self.pref_int = pool.preferred
+      self.non_pref_int = pool.non_preferred
+      self.caller_int = pool.caller_saved
+      self.scratch_int = pool.scratch
+    }
+    Float => {
+      if self.has_float {
+        raise @regalloc.InvalidProgram(
+          "duplicate Float register bank at field '\{label}'",
+        )
+      }
+      self.has_float = true
+      self.pref_float = pool.preferred
+      self.non_pref_float = pool.non_preferred
+      self.caller_float = pool.caller_saved
+      self.scratch_float = pool.scratch
+    }
+    Vector => {
+      if self.has_vec {
+        raise @regalloc.InvalidProgram(
+          "duplicate Vector register bank at field '\{label}'",
+        )
+      }
+      self.has_vec = true
+      self.pref_vec = pool.preferred
+      self.non_pref_vec = pool.non_preferred
+      self.caller_vec = pool.caller_saved
+      self.scratch_vec = pool.scratch
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub fn EnvAccumulator::finish(
+  self : EnvAccumulator,
+) -> @regalloc.MachineEnv raise @regalloc.RegAllocError {
+  let env = @regalloc.MachineEnv::new(
+    preferred_int=self.pref_int,
+    non_preferred_int=self.non_pref_int,
+    preferred_float=self.pref_float,
+    non_preferred_float=self.non_pref_float,
+    caller_saved_int=self.caller_int,
+    caller_saved_float=self.caller_float,
+    scratch_int=self.scratch_int,
+    scratch_float=self.scratch_float,
+    preferred_vec=self.pref_vec,
+    non_preferred_vec=self.non_pref_vec,
+    caller_saved_vec=self.caller_vec,
+    scratch_vec=self.scratch_vec,
+  )
+  env.validate()
+  env
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] collect_banks_into(
+  banks : R,
+  acc : EnvAccumulator,
+) -> Unit raise @regalloc.RegAllocError where All[R, BankDescriptor] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (head, rest) = @tuple.split_head(banks)
+      let desc : V = head
+      EnvAccumulator::add_bank[V](acc, @tuple.label_name[K](), desc)
+      collect_banks_into[Rest](rest, acc)
+    }
+  }
+}
+
+///|
+/// Builds and validates a `@regalloc.MachineEnv` from any `NamedTuple` row of
+/// `BankDescriptor` entries (zero dictionary overhead via `#graft.monomorph`).
+#graft.monomorph
+pub fn[Banks : NamedTuple] bank_env_from_row(
+  banks : Banks,
+) -> @regalloc.MachineEnv raise @regalloc.RegAllocError where All[Banks, BankDescriptor] {
+  let acc = EnvAccumulator::new()
+  collect_banks_into[Banks](banks, acc)
+  acc.finish()
+}
+
+///|
+/// Builds and validates a `@regalloc.MachineEnv` directly from any accessible
+/// `pub(all) struct` whose fields implement `BankDescriptor` via `FromStruct[T]`.
+#graft.monomorph
+pub fn[T] bank_env_from_struct(
+  spec : T,
+) -> @regalloc.MachineEnv raise @regalloc.RegAllocError where All[FromStruct[T], BankDescriptor] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => bank_env_from_row[R](@tuple.from_struct(spec))
+    _ =>
+      @graft.compile_error!(
+        "bank_env_from_struct requires a record struct whose FromStruct[T] is a NamedTuple of BankDescriptor fields",
+      )
+  }
+}
+
+///|
+/// Computes a `NamedTuple` mapping every bank label in `Banks` to its total
+/// allocatable register count.
+#graft.monomorph
+pub fn[Banks : NamedTuple] bank_counts_row(
+  banks : Banks,
+) -> BankCounts[Banks] where All[Banks, BankDescriptor] {
+  #inline match Banks {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (head, rest) = @tuple.split_head(banks)
+      @tuple.cons_named[K](
+        BankDescriptor::bank_pool(head).total_regs(),
+        bank_counts_row[Rest](rest),
+      )
+    }
+  }
+}
+
+///|
+/// Projects an `AllocOutput`'s spill counts into a `NamedTuple` keyed by the
+/// target's own bank labels in `Banks`.
+#graft.monomorph
+pub fn[Banks : NamedTuple] bank_spills_row(
+  banks : Banks,
+  out : @regalloc.AllocOutput,
+) -> BankCounts[Banks] where All[Banks, BankDescriptor] {
+  #inline match Banks {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (head, rest) = @tuple.split_head(banks)
+      let n = match BankDescriptor::bank_pool(head).reg_class {
+        Int => out.num_int_spills
+        Float => out.num_float_spills
+        Vector => out.num_vec_spills
+      }
+      @tuple.cons_named[K](n, bank_spills_row[Rest](rest, out))
+    }
+  }
+}
+
+///|
+/// Projects a single bank entry `K` from `BankSet[Banks]` at compile time.
+#graft.monomorph
+pub fn[Banks : NamedTuple, K : Label] bank_get(
+  set : BankSet[Banks],
+) -> @tuple.FieldType[Banks, K] {
+  let row : Banks = set.banks
+  @tuple.field_get[Banks, K](row)
+}
+
+///|
+/// Right-biased compile-time merge of two `BankSet` rows (e.g. overriding the
+/// `vec` bank of a target while preserving `gpr` and `fpr`).
+#graft.monomorph
+pub fn[R1 : NamedTuple, R2 : NamedTuple] bank_merge(
+  base : BankSet[R1],
+  overrides : BankSet[R2],
+) -> BankSet[@tuple.Merge[R1, R2]] {
+  let r1 : R1 = base.banks
+  let r2 : R2 = overrides.banks
+  BankSet::new(@tuple.merge[R1, R2](r1, r2))
+}
+
+///|
+/// Returns the declared bank names of a `NamedTuple` bank row `Banks`.
+#graft.monomorph
+pub fn[Banks : NamedTuple] bank_names() -> Array[String] {
+  @tuple.field_names[Banks]()
+}
+
+///|
+/// Returns the declared bank field names of any `pub(all) struct` bank spec `T`.
+#graft.monomorph
+pub fn[T] struct_bank_names() -> Array[String] {
+  @tuple.struct_field_names[T]()
+}
+
+///|
+/// Allocates and symbolically verifies `prog` against any `NamedTuple` bank row
+/// `Banks`, returning a structured `#(output~, counts~, spills~)` result keyed
+/// by the target's exact bank labels.
+#graft.monomorph
+pub fn[Banks : NamedTuple] allocate_banked_row(
+  banks : Banks,
+  prog : @regalloc.Program,
+) -> #(
+  output : @regalloc.AllocOutput,
+  counts : BankCounts[Banks],
+  spills : BankCounts[Banks],
+) raise @regalloc.RegAllocError where All[Banks, BankDescriptor] {
+  let env = bank_env_from_row[Banks](banks)
+  let output = @regalloc.allocate_and_verify(prog, env)
+  let counts = bank_counts_row[Banks](banks)
+  let spills = bank_spills_row[Banks](banks, output)
+  #(output = output, counts = counts, spills = spills)
+}
+
+///|
+/// Allocates and symbolically verifies `prog` against any `pub(all) struct`
+/// bank specification `T` via `FromStruct[T]` + `All`.
+#graft.monomorph
+pub fn[T] allocate_banked_struct(
+  spec : T,
+  prog : @regalloc.Program,
+) -> @regalloc.AllocOutput raise @regalloc.RegAllocError where All[FromStruct[T], BankDescriptor] {
+  let env = bank_env_from_struct[T](spec)
+  @regalloc.allocate_and_verify(prog, env)
+}

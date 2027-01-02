@@ -1,0 +1,157 @@
+///|
+/// Builder for SSA-with-block-params `Program` inputs.
+struct ProgramBuilder {
+  vreg_classes : Array[RegClass]
+  blocks : Array[Block]
+  mut entry : BlockId
+  snapshots : Array[(BlockId, SnapshotReq)]
+  remat_vregs : Array[VReg]
+  gc_vregs : Array[VReg]
+}
+
+///|
+fn require_builder_block(block : BlockId, label : String) using (
+  b : ProgramBuilder,
+) -> Unit raise RegAllocError {
+  if block.id < 0 || block.id >= b.blocks.length() {
+    raise InvalidProgram(@fmt.format!("{} out of range: {}", label, block.id))
+  }
+}
+
+///|
+pub fn ProgramBuilder::new() -> ProgramBuilder {
+  {
+    vreg_classes: [],
+    blocks: [],
+    entry: BlockId::new(0),
+    snapshots: [],
+    remat_vregs: [],
+    gc_vregs: [],
+  }
+}
+
+///|
+pub fn ProgramBuilder::new_vreg(
+  self : ProgramBuilder,
+  class : RegClass,
+) -> VReg {
+  let id = self.vreg_classes.length()
+  self.vreg_classes.push(class)
+  VReg::new(id, class)
+}
+
+///|
+const BuilderBankMethods = @regalloc_gen.builder_bank_methods! {
+  int: Int;
+  float: Float;
+  vec: Vector;
+}
+
+///|
+pub fn ProgramBuilder::mark_gc(self : ProgramBuilder, v : VReg) -> Unit {
+  if !self.gc_vregs.contains(v) {
+    self.gc_vregs.push(v)
+  }
+}
+
+///|
+pub fn ProgramBuilder::new_gc_int(self : ProgramBuilder) -> VReg {
+  let v = self.new_int()
+  self.gc_vregs.push(v)
+  v
+}
+
+///|
+pub fn ProgramBuilder::mark_remat(self : ProgramBuilder, v : VReg) -> Unit {
+  if !self.remat_vregs.contains(v) {
+    self.remat_vregs.push(v)
+  }
+}
+
+///|
+pub fn ProgramBuilder::new_block(
+  self : ProgramBuilder,
+  params~ : Array[VReg] = [],
+  loop_depth~ : Int32 = 0,
+) -> BlockId {
+  let id = self.blocks.length()
+  self.blocks.push(Block::new(params~, insts=[], succs=[], loop_depth~))
+  BlockId::new(id)
+}
+
+///|
+pub fn ProgramBuilder::add_block_param(
+  self : ProgramBuilder,
+  block : BlockId,
+  class : RegClass,
+) -> VReg raise RegAllocError {
+  given b : ProgramBuilder = self
+  require_builder_block(block, "block id")
+  let v = self.new_vreg(class)
+  self.blocks[block.id].params.push(v)
+  v
+}
+
+///|
+pub fn ProgramBuilder::emit(
+  self : ProgramBuilder,
+  block : BlockId,
+  operands : Array[Operand],
+  is_call~ : Bool = false,
+  is_safepoint~ : Bool = false,
+) -> Int32 raise RegAllocError {
+  given b : ProgramBuilder = self
+  require_builder_block(block, "block id")
+  let insts = self.blocks[block.id].insts
+  let idx = insts.length()
+  insts.push(Inst::new(operands, is_call~, is_safepoint~))
+  idx
+}
+
+///|
+pub fn ProgramBuilder::branch(
+  self : ProgramBuilder,
+  from : BlockId,
+  to : BlockId,
+  args~ : Array[VReg] = [],
+) -> Unit raise RegAllocError {
+  given b : ProgramBuilder = self
+  require_builder_block(from, "source block id")
+  require_builder_block(to, "target block id")
+  self.blocks[from.id].succs.push(BranchTarget::new(to, args~))
+}
+
+///|
+pub fn ProgramBuilder::add_snapshot(
+  self : ProgramBuilder,
+  block : BlockId,
+  inst_idx : Int32,
+  live : Array[VReg],
+) -> Unit raise RegAllocError {
+  given b : ProgramBuilder = self
+  require_builder_block(block, "snapshot block id")
+  self.snapshots.push((block, SnapshotReq::new(inst_idx, live)))
+}
+
+///|
+pub fn ProgramBuilder::set_entry(
+  self : ProgramBuilder,
+  block : BlockId,
+) -> Unit raise RegAllocError {
+  given b : ProgramBuilder = self
+  require_builder_block(block, "entry block id")
+  self.entry = block
+}
+
+///|
+pub fn ProgramBuilder::build(self : ProgramBuilder) -> Program {
+  Program::new(
+    num_vregs=self.vreg_classes.length(),
+    vreg_classes=self.vreg_classes,
+    blocks=self.blocks,
+    entry=self.entry,
+    snapshots=self.snapshots,
+    remat_vregs=self.remat_vregs,
+    gc_vregs=self.gc_vregs,
+  )
+}

@@ -1,0 +1,6 @@
+mbt_compat = "strict"
+
+uses {
+  "./internal/macros" @regalloc_gen,
+  "graft-lang/x/fmt/plugin" @fmt,
+}

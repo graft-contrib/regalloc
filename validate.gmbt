@@ -1,0 +1,338 @@
+///|
+fn is_scratch(p : PReg) using (env : MachineEnv) -> Bool {
+  p == env.scratch_int || p == env.scratch_float || p == env.scratch_vec
+}
+
+///|
+const BankPoolValidators = @regalloc_gen.validate_bank_pools! {
+  int: Int;
+  float: Float;
+  vec: Vector;
+}
+
+///|
+fn validate_env() using (env : MachineEnv) -> Unit raise RegAllocError {
+  validate_all_bank_pools(env)
+}
+
+///|
+fn validate_vreg(v : VReg, role : String) using (
+  prog : Program,
+) -> Unit raise RegAllocError {
+  if v.id < 0 || v.id >= prog.num_vregs {
+    raise InvalidProgram(@fmt.format!("{} vreg out of range: {}", role, v.id))
+  }
+  if v.class != prog.vreg_classes[v.id] {
+    raise InvalidProgram(
+      @fmt.format!("{} vreg class mismatch: v{}", role, v.id),
+    )
+  }
+}
+
+///|
+fn validate_inst_operands(inst : Inst, inst_id : InstId) using (
+  prog : Program,
+  env : MachineEnv,
+) -> Unit raise RegAllocError {
+  let ops = inst.operands
+  let at = @fmt.format!(" at inst {}", inst_id.id)
+  let fixed_uses : Map[PReg, Int32] = Map([])
+  let early_defs : Map[PReg, Bool] = Map([])
+  let fixed_defs : Map[PReg, Bool] = Map([])
+  let reused_inputs : Map[Int32, Bool] = Map([])
+  let reused_vregs : Map[Int32, Bool] = Map([])
+
+  // Pass 1: validate individual operands and fixed Use / EarlyDef / Def sets.
+  let mut j = 0
+  while j < ops.length() {
+    match ops[j] {
+      Use(v, c) => {
+        validate_vreg(v, "use")
+        match c {
+          AnyReg => ()
+          Any => ()
+          FixedReg(p) => {
+            if p.class != v.class {
+              raise InvalidProgram(
+                @fmt.format!("use FixedReg class mismatch{}", at),
+              )
+            }
+            if is_scratch(p) {
+              raise InvalidProgram(
+                @fmt.format!("use FixedReg cannot be scratch{}", at),
+              )
+            }
+            match fixed_uses.get(p) {
+              Some(prev_vid) => {
+                if prev_vid != v.id {
+                  raise InvalidProgram(
+                    @fmt.format!("conflicting FixedReg uses{}", at),
+                  )
+                }
+                fixed_uses[p] = v.id
+              }
+              None => { fixed_uses[p] = v.id }
+            }
+          }
+          ReuseInput(_) =>
+            raise InvalidProgram(
+              @fmt.format!("Use cannot have ReuseInput constraint{}", at),
+            )
+        }
+      }
+      EarlyDef(v, c) => {
+        validate_vreg(v, "earlydef")
+        match c {
+          AnyReg => ()
+          Any =>
+            raise InvalidProgram(
+              @fmt.format!("EarlyDef cannot use Constraint::Any{}", at),
+            )
+          FixedReg(p) => {
+            if p.class != v.class {
+              raise InvalidProgram(
+                @fmt.format!("earlydef FixedReg class mismatch{}", at),
+              )
+            }
+            if is_scratch(p) {
+              raise InvalidProgram(
+                @fmt.format!("earlydef FixedReg cannot be scratch{}", at),
+              )
+            }
+            if fixed_uses.contains(p) {
+              raise InvalidProgram(
+                @fmt.format!("EarlyDef FixedReg conflicts with Use{}", at),
+              )
+            }
+            if early_defs.contains(p) {
+              raise InvalidProgram(
+                @fmt.format!("duplicate EarlyDef FixedReg{}", at),
+              )
+            }
+            early_defs[p] = true
+          }
+          ReuseInput(_) =>
+            raise InvalidProgram(
+              @fmt.format!("EarlyDef cannot use ReuseInput{}", at),
+            )
+        }
+      }
+      Def(v, c) => {
+        validate_vreg(v, "def")
+        match c {
+          AnyReg => ()
+          Any => ()
+          FixedReg(p) => {
+            if p.class != v.class {
+              raise InvalidProgram(
+                @fmt.format!("def FixedReg class mismatch{}", at),
+              )
+            }
+            if is_scratch(p) {
+              raise InvalidProgram(
+                @fmt.format!("def FixedReg cannot be scratch{}", at),
+              )
+            }
+            if fixed_defs.contains(p) {
+              raise InvalidProgram(@fmt.format!("duplicate Def FixedReg{}", at))
+            }
+            fixed_defs[p] = true
+          }
+          ReuseInput(_) => ()
+        }
+      }
+      Temp(_) => ()
+      Clobber(p) =>
+        if is_scratch(p) {
+          raise InvalidProgram(
+            @fmt.format!("Clobber cannot target scratch register{}", at),
+          )
+        }
+    }
+    j += 1
+  }
+
+  // Pass 2: cross-check EarlyDef vs Def fixed regs, and ReuseInput validity & collisions.
+  let early_keys = early_defs.keys().to_array()
+  let mut ek = 0
+  while ek < early_keys.length() {
+    let p = early_keys[ek]
+    if fixed_uses.contains(p) {
+      raise InvalidProgram(
+        @fmt.format!("EarlyDef FixedReg conflicts with Use{}", at),
+      )
+    }
+    if fixed_defs.contains(p) {
+      raise InvalidProgram(
+        @fmt.format!("EarlyDef FixedReg conflicts with Def{}", at),
+      )
+    }
+    ek += 1
+  }
+  let mut rj = 0
+  while rj < ops.length() {
+    if ops[rj] is Def(v, ReuseInput(k)) {
+      if k < 0 || k >= ops.length() {
+        raise InvalidProgram(
+          @fmt.format!("ReuseInput index out of range{}", at),
+        )
+      }
+      match ops[k] {
+        Use(uv, uc) => {
+          if uv.class != v.class {
+            raise InvalidProgram(
+              @fmt.format!("ReuseInput class mismatch{}", at),
+            )
+          }
+          if reused_inputs.contains(k) {
+            raise InvalidProgram(
+              @fmt.format!("duplicate ReuseInput target{}", at),
+            )
+          }
+          reused_inputs[k] = true
+          if reused_vregs.contains(uv.id) {
+            raise InvalidProgram(
+              @fmt.format!("ReuseInput aliases same vreg twice{}", at),
+            )
+          }
+          reused_vregs[uv.id] = true
+          if uc is Any {
+            raise InvalidProgram(
+              @fmt.format!(
+                "ReuseInput target cannot have Constraint::Any{}",
+                at,
+              ),
+            )
+          }
+          if uc is FixedReg(p) {
+            if early_defs.contains(p) {
+              raise InvalidProgram(
+                @fmt.format!(
+                  "ReuseInput target conflicts with EarlyDef FixedReg{}",
+                  at,
+                ),
+              )
+            }
+            if fixed_defs.contains(p) {
+              raise InvalidProgram(
+                @fmt.format!(
+                  "ReuseInput target conflicts with Def FixedReg{}",
+                  at,
+                ),
+              )
+            }
+            fixed_defs[p] = true
+          }
+        }
+        _ =>
+          raise InvalidProgram(
+            @fmt.format!("ReuseInput target must be a Use{}", at),
+          )
+      }
+    }
+    rj += 1
+  }
+}
+
+///|
+/// Validates a `Program` and its `MachineEnv` strictly.
+fn validate_program() using (
+  prog : Program,
+  env : MachineEnv,
+) -> Unit raise RegAllocError {
+  validate_env()
+  if prog.num_vregs < 0 || prog.vreg_classes.length() != prog.num_vregs {
+    raise InvalidProgram("vreg_classes length must equal num_vregs")
+  }
+  if prog.blocks.is_empty() {
+    raise InvalidProgram("CFG must contain at least one block")
+  }
+  let nb = prog.blocks.length()
+  if prog.entry.id < 0 || prog.entry.id >= nb {
+    raise InvalidProgram("CFG entry block out of range")
+  }
+  let mut b = 0
+  while b < nb {
+    let blk = prog.blocks[b]
+    let at_blk = @fmt.format!(" in block {}", b)
+    let seen_param : Map[Int32, Bool] = Map([])
+    let mut pi = 0
+    while pi < blk.params.length() {
+      let p = blk.params[pi]
+      validate_vreg(p, "block param")
+      if seen_param.contains(p.id) {
+        raise InvalidProgram(
+          @fmt.format!("duplicate block param v{}{}", p.id, at_blk),
+        )
+      }
+      seen_param[p.id] = true
+      pi += 1
+    }
+    if blk.loop_depth < 0 {
+      raise InvalidProgram(@fmt.format!("negative loop_depth{}", at_blk))
+    }
+    let mut i = 0
+    while i < blk.insts.length() {
+      validate_inst_operands(blk.insts[i], InstId::new(i))
+      i += 1
+    }
+    let mut s = 0
+    while s < blk.succs.length() {
+      let edge = blk.succs[s]
+      if edge.block.id < 0 || edge.block.id >= nb {
+        raise InvalidProgram(
+          @fmt.format!("branch target block out of range{}", at_blk),
+        )
+      }
+      let target = prog.blocks[edge.block.id]
+      if edge.args.length() != target.params.length() {
+        raise InvalidProgram(
+          @fmt.format!(
+            "branch arg count mismatch to block {}{}",
+            edge.block.id,
+            at_blk,
+          ),
+        )
+      }
+      let mut k = 0
+      while k < edge.args.length() {
+        validate_vreg(edge.args[k], "branch arg")
+        if edge.args[k].class != target.params[k].class {
+          raise InvalidProgram(
+            @fmt.format!("branch arg class mismatch{}", at_blk),
+          )
+        }
+        k += 1
+      }
+      s += 1
+    }
+    b += 1
+  }
+  let mut si = 0
+  while si < prog.snapshots.length() {
+    let (bid, snap) = prog.snapshots[si]
+    if bid.id < 0 || bid.id >= nb {
+      raise InvalidProgram("snapshot block out of range")
+    }
+    let blk = prog.blocks[bid.id]
+    if snap.inst_idx < 0 || snap.inst_idx >= blk.insts.length() {
+      raise InvalidProgram("snapshot inst_idx out of range")
+    }
+    let mut k = 0
+    while k < snap.live.length() {
+      validate_vreg(snap.live[k], "snapshot")
+      k += 1
+    }
+    si += 1
+  }
+  let mut ri = 0
+  while ri < prog.remat_vregs.length() {
+    validate_vreg(prog.remat_vregs[ri], "remat")
+    ri += 1
+  }
+  let mut gi = 0
+  while gi < prog.gc_vregs.length() {
+    validate_vreg(prog.gc_vregs[gi], "gc_vreg")
+    gi += 1
+  }
+}

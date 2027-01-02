@@ -1,0 +1,205 @@
+///|
+fn mk_field(name : String, ty : @elab.Ty) -> @elab.FieldView {
+  {
+    name,
+    ty,
+    mutable: false,
+    vis: @elab.Visibility::Default,
+    attrs: [],
+    doc: "",
+    span: @elab.Span::empty(),
+  }
+}
+
+///|
+fn mk_struct_site(
+  name : String,
+  fields : Array[@elab.FieldView],
+  raw_args~ : String = "",
+  is_pub~ : Bool = true,
+) -> @elab.DeclSite {
+  let vis = if is_pub {
+    @elab.Visibility::Pub
+  } else {
+    @elab.Visibility::Private
+  }
+  @elab.DeclSite::Attr(
+    macro_alias="regalloc_gen",
+    name="test",
+    target=@elab.DeclView::Struct(
+      {
+        name,
+        pkg: "graft-contrib/regalloc",
+        vis,
+        type_params: [],
+        fields,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    ),
+    args=@elab.Syntax::from_raw(raw_args, kind=@elab.SyntaxKind::AttrArgs),
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn mk_const_site(
+  raw_body : String,
+  const_name~ : String = "",
+) -> @elab.DeclSite {
+  @elab.DeclSite::ConstExpr(
+    macro_alias="regalloc_gen",
+    name="test",
+    const_name~,
+    is_pub=false,
+    delim="{",
+    args=[],
+    raw_body~,
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn run_ok(
+  f : (@elab.DeclCtx, @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail,
+  site : @elab.DeclSite,
+) -> String raise {
+  match f(@elab.DeclCtx::mock(), site) {
+    Items(items~, ..) => items.render_debug()
+    Replace(q) => q.render_debug()
+  }
+}
+
+///|
+fn run_err(
+  f : (@elab.DeclCtx, @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail,
+  site : @elab.DeclSite,
+) -> @elab.Diag raise {
+  try {
+    let _ = f(@elab.DeclCtx::mock(), site)
+    fail("expected ElabFail::Failed")
+  } catch {
+    @elab.ElabFail::Failed(d) => d
+    err => raise err
+  }
+}
+
+///|
+test "index_handle generates BlockId::new and ProgPoint helpers, rejects bad fields" {
+  let blk_code = run_ok(
+    @macros.expand_index_handle,
+    mk_struct_site("BlockId", [mk_field("id", @elab.Ty::Prim(Int))]),
+  )
+  assert_true(blk_code.contains("pub fn BlockId::new(id : Int32) -> BlockId"))
+  assert_true(blk_code.contains("BlockId::{ id }"))
+
+  let pp_code = run_ok(
+    @macros.expand_index_handle,
+    mk_struct_site(
+      "ProgPoint",
+      [mk_field("slot", @elab.Ty::Prim(Int))],
+      raw_args="prog_point=true",
+      is_pub=false,
+    ),
+  )
+  assert_true(
+    pp_code.contains("fn ProgPoint::use_pt(pos : Int32) -> ProgPoint"),
+  )
+  assert_true(pp_code.contains("ProgPoint::{ slot: 2 * pos }"))
+  assert_true(
+    pp_code.contains("fn ProgPoint::def_pt(pos : Int32) -> ProgPoint"),
+  )
+  assert_true(pp_code.contains("ProgPoint::{ slot: 2 * pos + 1 }"))
+
+  let bad_diag = run_err(
+    @macros.expand_index_handle,
+    mk_struct_site("Bad", [mk_field("x", @elab.Ty::Prim(String))]),
+  )
+  assert_true(bad_diag.message.contains("Int32"))
+  assert_true(!bad_diag.notes.is_empty())
+  assert_true(!bad_diag.suggestions.is_empty())
+}
+
+///|
+test "classed_handle preserves field order for PReg vs VReg and rejects bad ctor" {
+  let reg_cls = @elab.Ty::Named(
+    { pkg: "graft-contrib/regalloc", name: "RegClass", },
+    [],
+  )
+  let preg_code = run_ok(
+    @macros.expand_classed_handle,
+    mk_struct_site(
+      "PReg",
+      [mk_field("class", reg_cls), mk_field("index", @elab.Ty::Prim(Int))],
+      raw_args="ctors=\"int,float,vec\"",
+    ),
+  )
+  assert_true(
+    preg_code.contains(
+      "pub fn PReg::new(class : RegClass, index : Int32) -> PReg",
+    ),
+  )
+  assert_true(preg_code.contains("pub fn PReg::int(index : Int32) -> PReg"))
+  assert_true(preg_code.contains("pub fn PReg::vec(index : Int32) -> PReg"))
+
+  let vreg_code = run_ok(
+    @macros.expand_classed_handle,
+    mk_struct_site(
+      "VReg",
+      [mk_field("id", @elab.Ty::Prim(Int)), mk_field("class", reg_cls)],
+      raw_args="ctors=\"int,float,vec\"",
+    ),
+  )
+  assert_true(
+    vreg_code.contains(
+      "pub fn VReg::new(id : Int32, class : RegClass) -> VReg",
+    ),
+  )
+
+  let bad_diag = run_err(
+    @macros.expand_classed_handle,
+    mk_struct_site(
+      "PReg",
+      [mk_field("class", reg_cls), mk_field("index", @elab.Ty::Prim(Int))],
+      raw_args="ctors=\"bogus\"",
+    ),
+  )
+  assert_true(bad_diag.message.contains("unknown bank ctor"))
+}
+
+///|
+test "bank macros and dense_bitset generate valid code and reject malformed entries" {
+  let env_code = run_ok(
+    @macros.expand_env_bank_methods,
+    mk_const_site("int: integer; float: floating-point; vec: vector;"),
+  )
+  assert_true(env_code.contains("pub fn MachineEnv::total_int_regs"))
+  assert_true(env_code.contains("pub fn MachineEnv::callee_saved_vec"))
+
+  let val_code = run_ok(
+    @macros.expand_validate_bank_pools,
+    mk_const_site("int: Int; float: Float; vec: Vector;"),
+  )
+  assert_true(val_code.contains("fn validate_int_pool(env : MachineEnv)"))
+  assert_true(val_code.contains("fn validate_all_bank_pools(env : MachineEnv)"))
+
+  let bs_code = run_ok(
+    @macros.expand_dense_bitset,
+    mk_const_site("priv", const_name="BitSet"),
+  )
+  assert_true(bs_code.contains("priv struct BitSet"))
+  assert_true(bs_code.contains("BitSet::{ words: Array::make(nwords, 0UL) }"))
+  assert_true(bs_code.contains("fn BitSet::union_into"))
+
+  let bad_env = run_err(
+    @macros.expand_env_bank_methods,
+    mk_const_site("missing_colon"),
+  )
+  assert_true(bad_env.message.contains("invalid entry"))
+  let bad_bs = run_err(
+    @macros.expand_dense_bitset,
+    mk_const_site("bad_vis", const_name="BitSet"),
+  )
+  assert_true(bad_bs.message.contains("visibility"))
+}

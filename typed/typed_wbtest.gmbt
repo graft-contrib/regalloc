@@ -1,0 +1,338 @@
+///|
+/// Whitebox tests verifying `FromStruct[T]` + `All[FromStruct[T], MachineBankSpec]`
+/// target machine descriptor validation, `const N`-bounded `BoundedBank[N]`
+/// masks, and heterogeneous `NamedTuple` `allocate_target_matrix` over
+/// `X86_64Target`, `AArch64Target`, and `RiscV64Target`.
+pub(all) struct MiniArmDescriptor {
+  gpr : BankSpec
+  fpr : BankSpec
+  vec : BankSpec
+}
+
+///|
+pub(all) struct BadDupClassDescriptor {
+  int_a : BankSpec
+  int_b : BankSpec
+}
+
+///|
+fn build_typed_loop_program() -> (
+  @regalloc.Program,
+  @regalloc.BlockId,
+  @regalloc.BlockId,
+) raise @regalloc.RegAllocError {
+  let b = @regalloc.ProgramBuilder::new()
+  let entry = b.new_block()
+  let hdr = b.new_block(loop_depth=1)
+  let exit_blk = b.new_block()
+  let g_init = b.new_int()
+  let f_init = b.new_float()
+  let v_init = b.new_vec()
+  let g_acc = b.add_block_param(hdr, @regalloc.Int)
+  let f_acc = b.add_block_param(hdr, @regalloc.Float)
+  let g_next = b.new_int()
+  let f_next = b.new_float()
+  let call_ret = b.new_int()
+  let _ = b.emit(
+    entry,
+    [
+      @regalloc.Operand::def_any(g_init),
+      @regalloc.Operand::def_any(f_init),
+      @regalloc.Operand::def_any(v_init),
+    ],
+  )
+  b.branch(entry, hdr, args=[g_init, f_init])
+  let _ = b.emit(
+    hdr,
+    [
+      @regalloc.Operand::use_any(g_acc),
+      @regalloc.Operand::def_reuse(g_next, 0),
+    ],
+  )
+  let _ = b.emit(
+    hdr,
+    [
+      @regalloc.Operand::use_any(f_acc),
+      @regalloc.Operand::use_any(v_init),
+      @regalloc.Operand::def_fixed(call_ret, @regalloc.PReg::int(0)),
+    ],
+    is_call=true,
+  )
+  let _ = b.emit(
+    hdr,
+    [
+      @regalloc.Operand::use_any(f_acc),
+      @regalloc.Operand::def_reuse(f_next, 0),
+    ],
+  )
+  b.branch(hdr, hdr, args=[g_next, f_next])
+  b.branch(hdr, exit_blk)
+  let _ = b.emit(
+    exit_blk,
+    [
+      @regalloc.Operand::use_any(g_next),
+      @regalloc.Operand::use_any(f_next),
+      @regalloc.Operand::use_any(v_init),
+      @regalloc.Operand::use_any(call_ret),
+    ],
+  )
+  (b.build(), hdr, exit_blk)
+}
+
+///|
+test "FromStruct[T] + All validates pub(all) struct machine descriptors and bounded const N banks" {
+  let gpr_pref = [0, 1, 2, 3, 4]
+  let gpr_bounded : BoundedBank[32] = bounded_bank[32](
+    reg_class=@regalloc.Int,
+    preferred=gpr_pref,
+    non_preferred=[19, 20, 21],
+    caller_saved=[0, 1, 2, 3, 4],
+    scratch=16,
+  )
+  // Mutating caller input or returned pool copies must not mutate opaque BoundedBank
+  gpr_pref.push(99)
+  let returned_pref = gpr_bounded.preferred()
+  returned_pref.push(77)
+  assert_eq(gpr_bounded.preferred(), [0, 1, 2, 3, 4])
+  assert_eq(gpr_bounded.capacity(), 32)
+  assert_eq(regset_capacity[32](gpr_bounded.allocatable_mask()), 32)
+  assert_eq(regset_count[32](gpr_bounded.allocatable_mask()), 8)
+  assert_eq(regset_count[32](gpr_bounded.caller_saved_mask()), 5)
+  assert_false(regset_contains_const[32, 16](gpr_bounded.allocatable_mask()))
+  assert_true(regset_contains_const[32, 19](gpr_bounded.allocatable_mask()))
+
+  let fpr_bounded : BoundedBank[32] = bounded_bank[32](
+    reg_class=@regalloc.Float,
+    preferred=[0, 1, 2, 3],
+    non_preferred=[8, 9],
+    caller_saved=[0, 1, 2, 3],
+    scratch=31,
+  )
+  let vec_bounded : BoundedBank[32] = bounded_bank[32](
+    reg_class=@regalloc.Vector,
+    preferred=[0, 1, 2],
+    non_preferred=[8, 9],
+    caller_saved=[0, 1, 2],
+    scratch=31,
+  )
+
+  let desc : MiniArmDescriptor = {
+    gpr: bounded_bank_to_spec[32](gpr_bounded),
+    fpr: bounded_bank_to_spec[32](fpr_bounded),
+    vec: bounded_bank_to_spec[32](vec_bounded),
+  }
+  let (prog, _, _) = build_typed_loop_program()
+  let alloc_res = allocate_machine_struct[MiniArmDescriptor, true](desc, prog)
+  assert_eq(alloc_res.audit.gpr.capacity, 32)
+  assert_eq(alloc_res.audit.gpr.allocatable, 8)
+  assert_eq(alloc_res.audit.gpr.caller_saved, 5)
+  assert_eq(alloc_res.audit.gpr.callee_saved, 3)
+  assert_eq(alloc_res.audit.fpr.callee_saved, 2)
+  assert_eq(alloc_res.audit.vec.callee_saved, 2)
+  assert_eq(alloc_res.output.total_spills(), 0)
+
+  // Reject out-of-bounds register index in bounded_bank[16]
+  let oob_rejected = try {
+    let _ : BoundedBank[16] = bounded_bank[16](
+      reg_class=@regalloc.Int,
+      preferred=[0, 16],
+      scratch=15,
+    )
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+  assert_true(oob_rejected)
+
+  // Reject caller_saved outside allocatable pool
+  let bad_caller = try {
+    let _ = validate_machine_struct[MiniArmDescriptor](
+      {
+        ..desc,
+        gpr: BankSpec::new(
+          reg_class=@regalloc.Int,
+          capacity=16,
+          preferred=[0, 1],
+          caller_saved=[0, 9],
+          scratch=15,
+        ),
+      },
+    )
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+  assert_true(bad_caller)
+
+  // Reject duplicate RegClass fields in a pub(all) struct descriptor
+  let dup_desc : BadDupClassDescriptor = {
+    int_a: BankSpec::new(
+      reg_class=@regalloc.Int,
+      capacity=16,
+      preferred=[0, 1],
+      scratch=15,
+    ),
+    int_b: BankSpec::new(
+      reg_class=@regalloc.Int,
+      capacity=16,
+      preferred=[2, 3],
+      scratch=14,
+    ),
+  }
+  let dup_rejected = try {
+    let _ = validate_machine_struct[BadDupClassDescriptor](dup_desc)
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+  assert_true(dup_rejected)
+
+  // Reject duplicate entries in caller_saved for both bounded_bank and validate_machine_struct
+  let dup_caller_bounded = try {
+    let _ : BoundedBank[16] = bounded_bank[16](
+      reg_class=@regalloc.Int,
+      preferred=[0, 1, 2],
+      caller_saved=[0, 0],
+      scratch=15,
+    )
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+  assert_true(dup_caller_bounded)
+
+  let dup_caller_struct = try {
+    let _ = validate_machine_struct[MiniArmDescriptor](
+      {
+        ..desc,
+        gpr: BankSpec::new(
+          reg_class=@regalloc.Int,
+          capacity=16,
+          preferred=[0, 1, 2],
+          caller_saved=[0, 0],
+          scratch=15,
+        ),
+      },
+    )
+    false
+  } catch {
+    @regalloc.InvalidProgram(_) => true
+    _ => false
+  }
+  assert_true(dup_caller_struct)
+}
+
+///|
+test "RegSet masks unused tail bits >= N across all ops and handles short backing arrays safely" {
+  // Whitebox test: construct RegSet[16] values with dirty bits >= 16 and verify
+  // every operation strictly ignores and strips unused high tail bits.
+  let dirty_full : RegSet[16] = RegSetData::{
+    cap: 16,
+    words: [0xFFFF_FFFF_FFFF_FFFFUL],
+    tag: cap_tag[16](),
+  }
+  let clean_full : RegSet[16] = regset_full[16]()
+  assert_eq(dirty_full, clean_full)
+  assert_eq(regset_count[16](dirty_full), 16)
+  assert_eq(regset_first_set[16](dirty_full), Some(0))
+  assert_eq(regset_first_free[16](dirty_full), None)
+  assert_eq(regset_to_array[16](dirty_full).length(), 16)
+  assert_true(regset_is_subset[16](dirty_full, clean_full))
+  assert_eq(regset_not[16](dirty_full), regset_empty[16]())
+
+  // High-only dirty bits (bits 16..63 set, bits 0..15 clear) behave as empty set.
+  let dirty_empty : RegSet[16] = RegSetData::{
+    cap: 16,
+    words: [0xFFFF_FFFF_FFFF_0000UL],
+    tag: cap_tag[16](),
+  }
+  let clean_empty : RegSet[16] = regset_empty[16]()
+  assert_eq(dirty_empty, clean_empty)
+  assert_eq(regset_count[16](dirty_empty), 0)
+  assert_eq(regset_first_set[16](dirty_empty), None)
+  assert_eq(regset_first_free[16](dirty_empty), Some(0))
+  assert_true(regset_is_disjoint[16](dirty_empty, clean_full))
+  assert_true(regset_is_subset[16](dirty_empty, clean_empty))
+  assert_eq(regset_union[16](dirty_empty, clean_empty), clean_empty)
+  assert_eq(regset_intersect[16](dirty_empty, dirty_full), clean_empty)
+  assert_eq(regset_diff[16](dirty_empty, clean_empty), clean_empty)
+  assert_eq(regset_not[16](dirty_empty), clean_full)
+  assert_eq(regset_union[16](dirty_empty, clean_empty).words, [0UL])
+
+  // Short backing word array never panics OOB (defensive normalization).
+  let short_128 : RegSet[128] = RegSetData::{
+    cap: 128,
+    words: [1UL],
+    tag: cap_tag[128](),
+  }
+  let empty_128 : RegSet[128] = regset_empty[128]()
+  assert_eq(regset_count[128](short_128), 1)
+  assert_eq(regset_to_array[128](short_128), [0])
+  assert_eq(regset_to_array[128](regset_union[128](short_128, empty_128)), [0])
+  assert_true(regset_is_disjoint[128](short_128, empty_128))
+  assert_false(regset_contains[128](short_128, 64))
+  let expanded = regset_insert[128](short_128, 127)
+  assert_eq(regset_to_array[128](expanded), [0, 127])
+}
+
+///|
+test "allocate_target_matrix instantiates RegTarget across x86-64, AArch64, and RISC-V 64" {
+  let (prog, hdr, _) = build_typed_loop_program()
+  let func = SsaFunc::new("multi_arch_loop", prog)
+  let targets : #(
+    x86 : X86_64Target,
+    arm : AArch64Target,
+    rv : RiscV64Target,
+  ) = #(
+    x86 = X86_64Target::new(@abi.Win64),
+    arm = AArch64Target::new(),
+    rv = RiscV64Target::new(),
+  )
+  let matrix = allocate_target_matrix[#(
+    x86 : X86_64Target,
+    arm : AArch64Target,
+    rv : RiscV64Target,
+  ), SsaFunc, true](targets, func)
+  assert_eq(matrix.x86.target_name, "x86_64-win64")
+  assert_eq(matrix.arm.target_name, "aarch64-aapcs64")
+  assert_eq(matrix.rv.target_name, "riscv64-lp64d")
+  assert_eq(matrix.x86.func_name, "multi_arch_loop")
+  assert_eq(matrix.arm.func_name, "multi_arch_loop")
+  assert_eq(matrix.rv.func_name, "multi_arch_loop")
+  assert_eq(matrix.x86.bank_spills.length(), 3)
+  assert_eq(matrix.arm.bank_spills.length(), 3)
+  assert_eq(matrix.rv.bank_spills.length(), 3)
+
+  let x86_ret : @abi.X86PReg = inst_operand_reg(
+    targets.x86,
+    func,
+    matrix.x86,
+    hdr,
+    1,
+    2,
+  )
+  let arm_ret : @abi.Arm64PReg = inst_operand_reg(
+    targets.arm,
+    func,
+    matrix.arm,
+    hdr,
+    1,
+    2,
+  )
+  let rv_ret : RiscVPReg = inst_operand_reg(
+    targets.rv,
+    func,
+    matrix.rv,
+    hdr,
+    1,
+    2,
+  )
+  assert_eq(x86_ret, @abi.X86PReg::rax())
+  assert_eq(arm_ret, @abi.X(0))
+  assert_eq(rv_ret, X(0))
+  assert_eq(rv_ret.mnemonic(), "x0")
+}

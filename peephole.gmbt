@@ -1,0 +1,161 @@
+///|
+/// Peephole pass eliminating provably redundant spill reloads (`Stack(s) -> Reg(p)`),
+/// redundant spill stores (`Reg(p) -> Stack(s)`), and self-moves within a basic block.
+fn peephole_edits(
+  insts : Array[Inst],
+  inst_allocs : Array[Array[Allocation]],
+  edits : Array[(EditPoint, Edit)],
+  remats : Array[(EditPoint, VReg, PReg)],
+) using (env : MachineEnv) -> Array[(EditPoint, Edit)] {
+  if edits.is_empty() {
+    return edits
+  }
+  let n = insts.length()
+  let before : Array[Array[Edit]] = Array(capacity=n)
+  let after : Array[Array[Edit]] = Array(capacity=n)
+  let remat_before : Array[Array[PReg]] = Array(capacity=n)
+  let mut k = 0
+  while k < n {
+    before.push([])
+    after.push([])
+    remat_before.push([])
+    k += 1
+  }
+  let mut ei = 0
+  while ei < edits.length() {
+    let entry = edits[ei]
+    match entry.0 {
+      Before(idx) => if idx >= 0 && idx < n { before[idx].push(entry.1) }
+      After(idx) => if idx >= 0 && idx < n { after[idx].push(entry.1) }
+    }
+    ei += 1
+  }
+  let mut ri = 0
+  while ri < remats.length() {
+    let entry = remats[ri]
+    if entry.0 is Before(idx) && idx >= 0 && idx < n {
+      remat_before[idx].push(entry.2)
+    }
+    ri += 1
+  }
+
+  let reg_holds : Map[PReg, SpillSlot] = Map([])
+  let drop_slot = fn(s : SpillSlot) {
+    let stale : Array[PReg] = []
+    let keys = reg_holds.keys().to_array()
+    let mut ki = 0
+    while ki < keys.length() {
+      let p = keys[ki]
+      if reg_holds.get(p) == Some(s) {
+        stale.push(p)
+      }
+      ki += 1
+    }
+    let mut si = 0
+    while si < stale.length() {
+      reg_holds.remove(stale[si])
+      si += 1
+    }
+  }
+  let out : Array[(EditPoint, Edit)] = []
+  let process_edit = fn(pt : EditPoint, ed : Edit) {
+    match ed {
+      Move(src, dst) => {
+        if src == dst {
+          return
+        }
+        match (src, dst) {
+          (Stack(s), Reg(p)) =>
+            if reg_holds.get(p) == Some(s) {
+              return
+            } else {
+              reg_holds[p] = s
+              out.push((pt, ed))
+            }
+          (Reg(p), Stack(s)) =>
+            if reg_holds.get(p) == Some(s) {
+              return
+            } else {
+              drop_slot(s)
+              reg_holds[p] = s
+              out.push((pt, ed))
+            }
+          (Reg(sp), Reg(dp)) => {
+            match reg_holds.get(sp) {
+              Some(s) => { reg_holds[dp] = s }
+              None => reg_holds.remove(dp)
+            }
+            out.push((pt, ed))
+          }
+          (Stack(_), Stack(ds)) => {
+            drop_slot(ds)
+            out.push((pt, ed))
+          }
+        }
+      }
+    }
+  }
+
+  let mut i = 0
+  while i < n {
+    let mut bi = 0
+    while bi < before[i].length() {
+      process_edit(Before(i), before[i][bi])
+      bi += 1
+    }
+    let mut rbi = 0
+    while rbi < remat_before[i].length() {
+      reg_holds.remove(remat_before[i][rbi])
+      rbi += 1
+    }
+    let inst = insts[i]
+    if inst.is_call {
+      let mut ci = 0
+      while ci < env.caller_saved_int.length() {
+        reg_holds.remove(env.caller_saved_int[ci])
+        ci += 1
+      }
+      let mut cf = 0
+      while cf < env.caller_saved_float.length() {
+        reg_holds.remove(env.caller_saved_float[cf])
+        cf += 1
+      }
+      let mut cv = 0
+      while cv < env.caller_saved_vec.length() {
+        reg_holds.remove(env.caller_saved_vec[cv])
+        cv += 1
+      }
+    }
+    let allocs = inst_allocs[i]
+    let mut j = 0
+    while j < inst.operands.length() {
+      match inst.operands[j] {
+        Def(_, _) =>
+          if j < allocs.length() && allocs[j] is Reg(p) {
+            reg_holds.remove(p)
+          }
+        EarlyDef(_, _) =>
+          if j < allocs.length() && allocs[j] is Reg(p) {
+            reg_holds.remove(p)
+          }
+        Temp(_) =>
+          if j < allocs.length() && allocs[j] is Reg(p) {
+            reg_holds.remove(p)
+          }
+        Clobber(_) =>
+          if j < allocs.length() && allocs[j] is Reg(p) {
+            reg_holds.remove(p)
+          }
+        Use(_, _) => ()
+      }
+      j += 1
+    }
+    let mut ai = 0
+    while ai < after[i].length() {
+      process_edit(After(i), after[i][ai])
+      ai += 1
+    }
+    i += 1
+  }
+  out
+}

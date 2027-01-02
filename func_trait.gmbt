@@ -1,0 +1,148 @@
+///|
+/// Trait abstracting an IR function over SSA blocks with parameters, so callers
+/// can allocate directly from their own IR without materializing a `ProgramBuilder`.
+pub(open) trait Function {
+  fn num_vregs(Self) -> Int32
+  fn vreg_class(Self, VReg) -> RegClass
+  fn num_blocks(Self) -> Int32
+  fn entry_block(Self) -> BlockId
+  fn block_params(Self, BlockId) -> Array[VReg]
+  fn block_insts(Self, BlockId) -> Array[Inst]
+  fn block_succs(Self, BlockId) -> Array[BranchTarget]
+  fn block_loop_depth(Self, BlockId) -> Int32 = _
+  fn snapshots(Self) -> Array[(BlockId, SnapshotReq)] = _
+  fn remat_vregs(Self) -> Array[VReg] = _
+  fn gc_vregs(Self) -> Array[VReg] = _
+}
+
+///|
+impl Function with fn block_loop_depth(_self, _block) {
+  0
+}
+
+///|
+impl Function with fn snapshots(_self) {
+  []
+}
+
+///|
+impl Function with fn remat_vregs(_self) {
+  []
+}
+
+///|
+impl Function with fn gc_vregs(_self) {
+  []
+}
+
+///|
+pub impl Function for Program with fn num_vregs(self) {
+  self.num_vregs
+}
+
+///|
+pub impl Function for Program with fn vreg_class(self, v) {
+  self.vreg_classes[v.id]
+}
+
+///|
+pub impl Function for Program with fn num_blocks(self) {
+  self.blocks.length()
+}
+
+///|
+pub impl Function for Program with fn entry_block(self) {
+  self.entry
+}
+
+///|
+pub impl Function for Program with fn block_params(self, block) {
+  self.blocks[block.id].params
+}
+
+///|
+pub impl Function for Program with fn block_insts(self, block) {
+  self.blocks[block.id].insts
+}
+
+///|
+pub impl Function for Program with fn block_succs(self, block) {
+  self.blocks[block.id].succs
+}
+
+///|
+pub impl Function for Program with fn block_loop_depth(self, block) {
+  self.blocks[block.id].loop_depth
+}
+
+///|
+pub impl Function for Program with fn snapshots(self) {
+  self.snapshots
+}
+
+///|
+pub impl Function for Program with fn remat_vregs(self) {
+  self.remat_vregs
+}
+
+///|
+pub impl Function for Program with fn gc_vregs(self) {
+  self.gc_vregs
+}
+
+///|
+/// Materializes any `Function` implementation into a concrete `Program`.
+#graft.specialize(Program)
+pub fn[F : Function] program_from_function(func : F) -> Program {
+  let nv = Function::num_vregs(func)
+  let vreg_classes : Array[RegClass] = Array(capacity=nv)
+  let mut v = 0
+  while v < nv {
+    vreg_classes.push(Function::vreg_class(func, VReg::new(v, Int)))
+    v += 1
+  }
+  let nb = Function::num_blocks(func)
+  let blocks : Array[Block] = Array(capacity=nb)
+  let mut b = 0
+  while b < nb {
+    let bid = BlockId::new(b)
+    blocks.push(
+      Block::new(
+        params=Function::block_params(func, bid),
+        insts=Function::block_insts(func, bid),
+        succs=Function::block_succs(func, bid),
+        loop_depth=Function::block_loop_depth(func, bid),
+      ),
+    )
+    b += 1
+  }
+  Program::new(
+    num_vregs=nv,
+    vreg_classes~,
+    blocks~,
+    entry=Function::entry_block(func),
+    snapshots=Function::snapshots(func),
+    remat_vregs=Function::remat_vregs(func),
+    gc_vregs=Function::gc_vregs(func),
+  )
+}
+
+///|
+/// Allocates registers directly for any `Function` implementation.
+#graft.specialize(Program)
+pub fn[F : Function] allocate_func(
+  func : F,
+  env : MachineEnv,
+) -> AllocOutput raise RegAllocError {
+  func |> program_from_function |> allocate(env)
+}
+
+///|
+/// Allocates registers for any `Function` implementation and verifies the result.
+#graft.specialize(Program)
+pub fn[F : Function] allocate_func_and_verify(
+  func : F,
+  env : MachineEnv,
+) -> AllocOutput raise RegAllocError {
+  func |> program_from_function |> allocate_and_verify(env)
+}

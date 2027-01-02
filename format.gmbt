@@ -1,0 +1,248 @@
+///|
+fn fmt_class(c : RegClass) -> String {
+  match c {
+    Int => "i"
+    Float => "f"
+    Vector => "v"
+  }
+}
+
+///|
+fn fmt_preg(p : PReg) -> String {
+  @fmt.format!("{}r{}", fmt_class(p.class), p.index)
+}
+
+///|
+fn fmt_vreg(v : VReg) -> String {
+  @fmt.format!("v{}:{}", v.id, fmt_class(v.class))
+}
+
+///|
+fn fmt_alloc(a : Allocation) -> String {
+  match a {
+    Reg(p) => fmt_preg(p)
+    Stack(s) => @fmt.format!("{}s{}", fmt_class(s.class), s.index)
+  }
+}
+
+///|
+fn fmt_constraint(c : Constraint) -> String {
+  match c {
+    AnyReg => ""
+    Any => "?"
+    FixedReg(p) => @fmt.format!("@{}", fmt_preg(p))
+    ReuseInput(k) => @fmt.format!("=in{}", k)
+  }
+}
+
+///|
+fn fmt_operand(op : Operand) -> String {
+  match op {
+    Use(v, c) => @fmt.format!("use {}{}", fmt_vreg(v), fmt_constraint(c))
+    Def(v, c) => @fmt.format!("def {}{}", fmt_vreg(v), fmt_constraint(c))
+    EarlyDef(v, c) => @fmt.format!("edef {}{}", fmt_vreg(v), fmt_constraint(c))
+    Temp(cls) => @fmt.format!("tmp:{}", fmt_class(cls))
+    Clobber(p) => @fmt.format!("clob {}", fmt_preg(p))
+  }
+}
+
+///|
+fn fmt_edit(ed : Edit) -> String {
+  match ed {
+    Move(s, d) => @fmt.format!("{} -> {}", fmt_alloc(s), fmt_alloc(d))
+  }
+}
+
+///|
+fn write_vreg_tuple(vs : Array[VReg]) using (buf : StringBuilder) -> Unit {
+  if !vs.is_empty() {
+    buf.write_string("(")
+    let mut k = 0
+    while k < vs.length() {
+      if k > 0 {
+        buf.write_string(", ")
+      }
+      buf.write_string(fmt_vreg(vs[k]))
+      k += 1
+    }
+    buf.write_string(")")
+  }
+}
+
+///|
+fn fmt_inst(inst : Inst, allocs : Array[Allocation]?) -> String {
+  let buf = StringBuilder()
+  if inst.is_safepoint {
+    buf.write_string("safepoint ")
+  }
+  if inst.is_call {
+    buf.write_string("call ")
+  }
+  let mut j = 0
+  while j < inst.operands.length() {
+    if j > 0 {
+      buf.write_string(", ")
+    }
+    buf.write_string(fmt_operand(inst.operands[j]))
+    if allocs is Some(a) && j < a.length() {
+      buf.write_string(@fmt.format!(" [{}]", fmt_alloc(a[j])))
+    }
+    j += 1
+  }
+  buf.to_string()
+}
+
+///|
+/// Formats a `Program` as a readable diagnostic dump.
+pub fn format_program(prog : Program) -> String {
+  given buf : StringBuilder = StringBuilder()
+  buf.write_string(
+    @fmt.format!(
+      "program (vregs={}, blocks={}, entry=b{})\n",
+      prog.num_vregs,
+      prog.blocks.length(),
+      prog.entry.id,
+    ),
+  )
+  let mut bi = 0
+  while bi < prog.blocks.length() {
+    let blk = prog.blocks[bi]
+    buf.write_string(@fmt.format!("b{}", bi))
+    write_vreg_tuple(blk.params)
+    buf.write_string(":\n")
+    let mut i = 0
+    while i < blk.insts.length() {
+      buf.write_string(
+        @fmt.format!("  {}: {}\n", i, fmt_inst(blk.insts[i], None)),
+      )
+      i += 1
+    }
+    if !blk.succs.is_empty() {
+      buf.write_string("  -> ")
+      let mut s = 0
+      while s < blk.succs.length() {
+        if s > 0 {
+          buf.write_string(" | ")
+        }
+        let edge = blk.succs[s]
+        buf.write_string(@fmt.format!("b{}", edge.block.id))
+        write_vreg_tuple(edge.args)
+        s += 1
+      }
+      buf.write_string("\n")
+    }
+    bi += 1
+  }
+  buf.to_string()
+}
+
+///|
+/// Formats a `Program` together with its `AllocOutput`.
+pub fn format_alloc(prog : Program, out : AllocOutput) -> String {
+  let buf = StringBuilder()
+  buf.write_string(@fmt.format!("alloc {}\n", out.stats().to_string()))
+  let mut bi = 0
+  while bi < prog.blocks.length() {
+    let blk = prog.blocks[bi]
+    buf.write_string(@fmt.format!("b{}:\n", bi))
+    let (before, after) = out.edits_by_inst(BlockId::new(bi)) catch {
+      _ => ([], [])
+    }
+    let remats = out.remats_by_inst(BlockId::new(bi)) catch {
+      _ => []
+    }
+    let mut i = 0
+    while i < blk.insts.length() {
+      if i < before.length() {
+        let mut ei = 0
+        while ei < before[i].length() {
+          buf.write_string(
+            @fmt.format!("  before {}: {}\n", i, fmt_edit(before[i][ei])),
+          )
+          ei += 1
+        }
+      }
+      if i < remats.length() {
+        let mut ri = 0
+        while ri < remats[i].length() {
+          let rm = remats[i][ri]
+          buf.write_string(
+            @fmt.format!(
+              "  before {}: remat {} -> {}\n",
+              i,
+              fmt_vreg(rm.0),
+              fmt_preg(rm.1),
+            ),
+          )
+          ri += 1
+        }
+      }
+      let al = if bi < out.block_inst_allocs.length() &&
+        i < out.block_inst_allocs[bi].length() {
+        Some(out.block_inst_allocs[bi][i])
+      } else {
+        None
+      }
+      buf.write_string(
+        @fmt.format!("  {}: {}\n", i, fmt_inst(blk.insts[i], al)),
+      )
+      if i < after.length() {
+        let mut ei = 0
+        while ei < after[i].length() {
+          buf.write_string(
+            @fmt.format!("  after {}: {}\n", i, fmt_edit(after[i][ei])),
+          )
+          ei += 1
+        }
+      }
+      i += 1
+    }
+    let mut s = 0
+    while s < blk.succs.length() {
+      let edge = blk.succs[s]
+      buf.write_string(@fmt.format!("  -> b{}", edge.block.id))
+      if bi < out.edge_moves.length() && s < out.edge_moves[bi].length() {
+        let mut ei = 0
+        while ei < out.edge_moves[bi][s].length() {
+          buf.write_string(
+            @fmt.format!(" [{}]", fmt_edit(out.edge_moves[bi][s][ei])),
+          )
+          ei += 1
+        }
+      }
+      buf.write_string("\n")
+      s += 1
+    }
+    bi += 1
+  }
+  if !out.safepoints.is_empty() {
+    buf.write_string("safepoints:\n")
+    let mut spi = 0
+    while spi < out.safepoints.length() {
+      let sp = out.safepoints[spi]
+      buf.write_string(
+        @fmt.format!("  b{}[{}]: regs=[", sp.block.id, sp.inst_idx),
+      )
+      let mut k = 0
+      while k < sp.live_regs.length() {
+        if k > 0 {
+          buf.write_string(", ")
+        }
+        buf.write_string(fmt_preg(sp.live_regs[k]))
+        k += 1
+      }
+      buf.write_string("] slots=[")
+      let mut sk = 0
+      while sk < sp.live_slots.length() {
+        if sk > 0 {
+          buf.write_string(", ")
+        }
+        buf.write_string(fmt_alloc(Stack(sp.live_slots[sk])))
+        sk += 1
+      }
+      buf.write_string("]\n")
+      spi += 1
+    }
+  }
+  buf.to_string()
+}
